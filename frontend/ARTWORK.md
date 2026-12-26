@@ -1,0 +1,7 @@
+# Sign-in illustration
+
+[community.png](src/assets/community.png) was created with the built-in image generation tool for the DevPartner login screen.
+
+## Prompt
+
+Use case: illustration-story. Create a square, full bleed editorial illustration for the visual half of a developer social app sign-in page. Artwork only. Two young adult college coders sitting together at a table, facing each other, working on one midnight blue open laptop in the center, their expressive smiling faces in three-quarter view. Left, South Asian man with thick messy black hair, small glasses and a vivid violet hoodie. Right, brown-skinned woman with her dark hair in a high bun, little earrings, warm sunflower yellow sweatshirt, pointing at the screen. A tiny cute green sprout sticker on laptop. Small coffee cup, a little plant. Above their heads two playful floating speech balloons containing simple code angle brackets and three dots, little hand-drawn four-point sparkles. Airy solid light lavender background, understated abstract periwinkle city skyline low on horizon, soft white clouds. Stylish modern indie internet brand cartoon with confident dark ink outlines, clean graphic silhouettes and flat cel shading, warm human expressions, very restrained screen print grain. Fun, minimal, charming and polished like an art-directed magazine cover. Keep both faces and laptop inside central 80%, some breathing space above. No words, letters, labels, logos, or watermark, no page UI, no frame.

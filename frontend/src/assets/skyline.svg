@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 240" fill="none">
+<defs>
+  <linearGradient id="dusk" x2="0" y2="1">
+    <stop stop-color="#aa98f9"/><stop offset=".6" stop-color="#dfc7fd"/><stop offset="1" stop-color="#ffceab"/>
+  </linearGradient>
+  <pattern id="light" width="20" height="21" patternUnits="userSpaceOnUse">
+    <path d="M2 5h6v9H2z" fill="#ffe1b1" opacity=".57"/>
+  </pattern>
+  <path id="cloud" fill="#fff9f2" d="M0 39Q6 22 31 24C41-4 79-9 91 20Q115 16 127 38Z"/>
+  <path id="star" d="M0-15Q0 0 12 0Q0 0 0 15Q0 0-12 0Q0 0 0-15" fill="#fffad2"/>
+  <path id="towers" d="M0 170h42v31h22v-79h47v40h34v-19h18v-13h20v13h27v45h60v-35h50v-33h32v47h23v-48h49v77h55v-24h22v-15h40v39h31v-50h60v39h25v-14h26v-10h26v47h67v-57h42v27h42v-75h43v49h18v-28h39v72h22v-48h38V240H0Z"/>
+</defs>
+<path fill="url(#dusk)" d="M0 0h1000v240H0z"/>
+<circle cx="708" cy="127" r="72" fill="#fff2be"/>
+<g opacity=".75"><use href="#cloud" x="530" y="76"/><use href="#cloud" x="89" y="23"/><use href="#cloud" x="800" y="19"/></g>
+<use href="#star" x="241" y="28"/><use href="#star" x="451" y="107"/><use href="#star" x="763" y="49"/>
+<use href="#towers" fill="#9882d7" opacity=".55"/>
+<g transform="translate(1000 10) scale(-1 1.15)"><use href="#towers" fill="#7564b9"/><use href="#towers" fill="url(#light)"/></g>
+<path d="M0 185h64v-25h64v53h44v-10h74v15h129v-16h43v29h125v-15h80v19h130v-30h64v-25h46v44h29v-20h33v-28h75v64H0Z" fill="#55438b"/>
+<g stroke="#493072" stroke-linecap="round" stroke-width="2.5"><path d="M310 72q9 0 13 8 1-10 13-12m-1-15q8 0 10 5 3-7 9-8"/></g>
+</svg>
