@@ -1,5 +1,6 @@
 package dev.devpartner.controller;
 
+import dev.devpartner.dto.DeveloperMatch;
 import dev.devpartner.dto.ProfileResponse;
 import dev.devpartner.dto.SessionResponse;
 import dev.devpartner.dto.UpdateSkillsRequest;
@@ -14,12 +15,13 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.util.List;
 import java.util.Map;
 
 /**
  * A controller receives requests from the frontend.
- * <p>Responsibility — Answer session requests and pass the signed-in user's skill edits to
- * ProfileService.
+ * <p>Responsibility — Answer session requests and send skill edits and developer searches to
+ * ProfileService for the signed-in user.
  */
 @RestController
 @RequestMapping("/api")
@@ -48,5 +50,10 @@ public class ProfileController {
     @PutMapping("/me/skills")
     public ProfileResponse updateSkills(OAuth2AuthenticationToken auth, @RequestBody UpdateSkillsRequest request) {
         return profiles.updateSkills(identities.from(auth), request.skills());
+    }
+
+    @GetMapping("/me/matches")
+    public List<DeveloperMatch> findMatches(OAuth2AuthenticationToken auth) {
+        return profiles.findMatches(identities.from(auth));
     }
 }

@@ -2,6 +2,7 @@ package dev.devpartner;
 
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.scheduling.annotation.EnableScheduling;
 
 /**
  * This is where the DevPartner backend starts.
@@ -9,6 +10,7 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
  * requests.
  */
 @SpringBootApplication
+@EnableScheduling
 public class DevPartnerApi {
     public static void main(String[] args) {
         SpringApplication.run(DevPartnerApi.class, args);

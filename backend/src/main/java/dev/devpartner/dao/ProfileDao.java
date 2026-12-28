@@ -7,11 +7,14 @@ import org.springframework.stereotype.Repository;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.UUID;
+
+import static dev.devpartner.model.ConnectionRequest.Status.ACCEPTED;
 
 /**
  * DAO stands for Data Access Object.
  * <p>Responsibility — Use ProfileRepository to find or create the user's profile and apply the
- * changes requested by ProfileService.
+ * changes requested by ProfileService. Read the IDs and skills needed for searches.
  */
 @Repository
 public class ProfileDao {
@@ -23,6 +26,18 @@ public class ProfileDao {
 
     public Optional<Profile> find(String accountId) {
         return profiles.findById(accountId);
+    }
+
+    public Optional<Profile> findByPublicId(UUID publicId) {
+        return profiles.findByPublicId(publicId);
+    }
+
+    public List<ProfileRepository.MatchCandidate> findMatchCandidates(String accountId) {
+        return profiles.findUnconnectedCandidates(accountId, ACCEPTED);
+    }
+
+    public List<Profile> lockForConnection(String senderId, UUID recipientKey) {
+        return profiles.lockForConnection(senderId, recipientKey);
     }
 
     public Profile saveIdentity(AccountIdentity identity) {

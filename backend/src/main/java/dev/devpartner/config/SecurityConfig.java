@@ -1,6 +1,8 @@
 package dev.devpartner.config;
 
+import dev.devpartner.security.OAuthLoginFailureHandler;
 import dev.devpartner.security.OAuthLoginSuccessHandler;
+import dev.devpartner.security.OAuthLoopbackOriginFilter;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -10,6 +12,7 @@ import org.springframework.security.config.oauth2.client.CommonOAuth2Provider;
 import org.springframework.security.oauth2.client.registration.ClientRegistration;
 import org.springframework.security.oauth2.client.registration.ClientRegistrationRepository;
 import org.springframework.security.oauth2.client.registration.InMemoryClientRegistrationRepository;
+import org.springframework.security.oauth2.client.web.OAuth2AuthorizationRequestRedirectFilter;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.HttpStatusEntryPoint;
 import org.springframework.security.web.authentication.logout.HttpStatusReturningLogoutSuccessHandler;
@@ -53,9 +56,10 @@ class SecurityConfig {
     }
 
     @Bean
-    SecurityFilterChain security(HttpSecurity http, OAuthLoginSuccessHandler onLogin,
+    SecurityFilterChain security(HttpSecurity http, OAuthLoginSuccessHandler onLogin, OAuthLoginFailureHandler onFailure,
                                  @Value("${app.origin}") String origin) throws Exception {
         return http
+                .addFilterBefore(new OAuthLoopbackOriginFilter(origin), OAuth2AuthorizationRequestRedirectFilter.class)
                 .authorizeHttpRequests(routes -> routes
                         .requestMatchers("/api/session", "/oauth2/**", "/login/oauth2/**", "/error").permitAll()
                         .anyRequest().authenticated())
@@ -65,7 +69,7 @@ class SecurityConfig {
                 .oauth2Login(oauth -> oauth
                         .loginPage(origin + "/")
                         .successHandler(onLogin)
-                        .failureUrl(origin + "/?signin=failed"))
+                        .failureHandler(onFailure))
                 .logout(logout -> logout.logoutUrl("/api/logout")
                         .deleteCookies("DEVPARTNER_SESSION")
                         .logoutSuccessHandler(new HttpStatusReturningLogoutSuccessHandler(HttpStatus.NO_CONTENT)))

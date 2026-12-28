@@ -1,0 +1,8 @@
+services:
+  coturn:
+    image: coturn/coturn:4.19.2-r0
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - ./turnserver.conf:/etc/coturn/turnserver.conf:ro
+      - ./tls:/etc/coturn/tls:ro

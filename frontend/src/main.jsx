@@ -1,12 +1,14 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { ArrowRight, CodeXml, LogOut, Pencil } from 'lucide-react'
+import { ArrowRight, LogOut } from 'lucide-react'
 import { FaGithub } from 'react-icons/fa6'
 import { FcGoogle } from 'react-icons/fc'
 import '@fontsource-variable/dm-sans'
 import { loadSession, updateSkills, signOut } from './api'
 import SkillEditor from './SkillEditor'
-import { SkillIcon } from './SkillIcon'
+import Avatar from './Avatar'
+import Dashboard from './Dashboard'
+import VoiceCalling from './VoiceCalling'
 import artwork from './assets/community.png'
 import './styles.css'
 
@@ -15,7 +17,12 @@ const providers = {
   google: { name: 'Google', icon: FcGoogle },
 }
 const demoKey = 'devpartner.preview'
-const loginFailed = new URLSearchParams(location.search).get('signin') === 'failed'
+const signInErrors = new Map([
+  ['session-expired', 'Your sign-in session expired. Start again with Continue with Google or GitHub.'],
+  ['cancelled', 'Sign-in was cancelled. You can try again below.'],
+  ['failed', 'Sign-in could not be completed. Please try again.'],
+])
+const signInError = signInErrors.get(new URLSearchParams(location.search).get('signin'))
 
 function Brand() {
   return <div className="brand"><img width="40" height="40" src="/devpartner.svg" alt="" />DevPartner</div>
@@ -32,7 +39,7 @@ function Login({ available, preview, offline }) {
           <h1>Welcome aboard<span>!</span></h1>
           <p className="subtitle">Sign in to create your developer profile or pick up where you left off.</p>
           {offline && <p className="warning" role="alert">The API is offline. Start the backend and <a href="/">retry</a>.</p>}
-          {!offline && loginFailed && <p className="warning" role="alert">Sign-in was cancelled or could not be completed. Please try again.</p>}
+          {!offline && signInError && <p className="warning" role="alert">{signInError}</p>}
           <div className="auth-buttons">
             {Object.entries(providers).map(([id, { name, icon: Icon }]) => {
               const contents = <><Icon size={22} aria-hidden="true" />Continue with {name}</>
@@ -66,49 +73,33 @@ function Setup({ provider, close }) {
   )
 }
 
-function Avatar({ user }) {
-  const [broken, setBroken] = useState(false)
-  const initials = user.name.trim().split(/\s+/).slice(0, 2).map(word => word[0]).join('')
-  return <div className="avatar" aria-hidden="true">
-    {user.avatar && !broken
-      ? <img src={user.avatar} referrerPolicy="no-referrer" alt="" onError={() => setBroken(true)} />
-      : initials.toUpperCase()}
-  </div>
-}
-
-function Dashboard({ user, edit }) {
-  const provider = providers[user.provider]
-  const Icon = provider?.icon
-  return (
-    <main className="profile panel">
-      <div className="cover" />
-      <div className="profile-detail">
-        <div className="profile-row">
-          <Avatar user={user} />
-          <button className="secondary" onClick={edit}><Pencil size={16} />Edit skills</button>
-        </div>
-        <h1>{user.name}</h1>
-        <p className="identity">
-          {user.username && <span>@{user.username}</span>}
-          {provider && <span><Icon size={16} />{provider.name}</span>}
-          {!provider && 'Local demo profile'}
-        </p>
-        <section className="my-skills">
-          <h2><CodeXml size={23} /> My skills <span>{user.skills.length}</span></h2>
-          <ul>{user.skills.map(skill => <li key={skill}><SkillIcon name={skill} />{skill}</li>)}</ul>
-        </section>
-      </div>
-    </main>
-  )
-}
+const pageTitles = { profile: 'Profile', discover: 'Discover', requests: 'Requests', connections: 'Connections' }
 
 function App() {
   const [session, setSession] = useState(null)
-  const [editing, setEditing] = useState(false)
+  const [path, setPath] = useState(() => location.pathname)
   const [message, setMessage] = useState('')
   const user = session?.user
-  const showEditor = user && (editing || !user.skills.length)
+  const showEditor = Boolean(user && (path === '/skills' || !user.skills.length))
   const demo = user?.provider === 'demo'
+  const partnerKey = /^\/connections\/([\da-f-]{36})$/i.exec(path)?.[1]
+  const route = partnerKey ? 'connections' : path.slice(1)
+  const view = !demo && Object.hasOwn(pageTitles, route) ? route : 'profile'
+
+  const navigate = useCallback((next, replace = false) => {
+    if (next !== location.pathname) {
+      if (replace) history.replaceState(null, '', next)
+      else history.pushState(null, '', next)
+      window.scrollTo(0, 0)
+    }
+    setPath(next)
+  }, [])
+
+  useEffect(() => {
+    const restorePath = () => setPath(location.pathname)
+    window.addEventListener('popstate', restorePath)
+    return () => window.removeEventListener('popstate', restorePath)
+  }, [])
 
   useEffect(() => {
     loadSession().then(data => {
@@ -121,11 +112,12 @@ function App() {
 
   useEffect(() => {
     if (!session) return
-    const screen = !user ? 'Sign in' : showEditor ? 'Your skills' : 'My profile'
+    const screen = !user ? 'Sign in' : showEditor ? 'Your skills' : pageTitles[view]
     document.title = 'DevPartner · ' + screen
-    history.replaceState(null, '', !user ? '/' : showEditor ? '/skills' : '/profile')
-    window.scrollTo(0, 0)
-  }, [session, showEditor, user])
+    if (!user) navigate('/', true)
+    else if (showEditor) navigate('/skills', true)
+    else if (view !== route) navigate('/profile', true)
+  }, [session, showEditor, user, route, view, navigate])
 
   function preview() {
     const profile = { name: 'Alex Morgan', provider: 'demo', skills: [] }
@@ -141,8 +133,8 @@ function App() {
     } else {
       saved = await updateSkills(skills, session.csrfToken)
     }
-    setEditing(false)
     setSession({ ...session, user: saved })
+    navigate('/profile', true)
   }
 
   async function logout() {
@@ -159,7 +151,7 @@ function App() {
   if (!user) return <Login available={session.providers} offline={session.offline}
     preview={import.meta.env.DEV ? preview : null} />
 
-  return <>
+  return <VoiceCalling csrfToken={demo ? null : session.csrfToken}>
     <header>
       <div className="nav">
         <Brand />
@@ -171,9 +163,10 @@ function App() {
       {message && <p role="alert" className="warning">{message}</p>}
     </header>
     {showEditor ?
-      <SkillEditor user={user} save={save} cancel={() => setEditing(false)} avatar={<Avatar user={user} />} /> :
-      <Dashboard user={user} edit={() => setEditing(true)} />}
-  </>
+      <SkillEditor user={user} save={save} cancel={() => navigate('/profile', true)} avatar={<Avatar user={user} />} /> :
+      <Dashboard user={user} provider={providers[user.provider]} csrfToken={session.csrfToken}
+        view={view} partnerKey={partnerKey} navigate={navigate} />}
+  </VoiceCalling>
 }
 
 createRoot(document.getElementById('root')).render(<App />)
