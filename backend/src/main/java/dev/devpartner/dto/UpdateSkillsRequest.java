@@ -4,7 +4,6 @@ import java.util.List;
 
 /**
  * DTO stands for Data Transfer Object.
- * <p>Responsibility — Carry the list of skills from the editor to ProfileController when the user
- * clicks Save.
+ * <p>Responsibility — Send the edited skills and the list the editor started with to ProfileController.
  */
-public record UpdateSkillsRequest(List<String> skills) {}
+public record UpdateSkillsRequest(List<String> skills, List<String> originalSkills) {}

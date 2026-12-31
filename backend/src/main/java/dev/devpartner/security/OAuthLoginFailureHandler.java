@@ -54,7 +54,8 @@ public class OAuthLoginFailureHandler implements AuthenticationFailureHandler {
             case "access_denied" -> "cancelled";
             default -> "failed";
         };
-        response.sendRedirect(origin + "/?signin=" + result);
+        response.sendRedirect(origin + (LinkRequests.intent(request) != null
+                ? "/profile?link=failed" : "/?signin=" + result));
     }
 
     private static String diagnostic(Throwable failure) {

@@ -1,0 +1,75 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Allow DevPartner main to run a fixed release command on one existing EC2 instance.
+
+Parameters:
+  InstanceId:
+    Type: AWS::EC2::Instance::Id
+    Description: Existing DevPartner instance managed by Systems Manager in this region.
+  GitHubSubject:
+    Type: String
+    Description: Copy the exact GitHubSubject shown in the setup run summary.
+    AllowedPattern: '^repo:[A-Za-z0-9-]+(@[0-9]+)?/[A-Za-z0-9_.-]+(@[0-9]+)?:ref:refs/heads/main$'
+
+Resources:
+  ReleaseCommand:
+    Type: AWS::SSM::Document
+    Properties:
+      Name: DevPartnerRelease
+      DocumentType: Command
+      DocumentFormat: YAML
+      UpdateMethod: NewVersion
+      Content:
+        schemaVersion: '2.2'
+        description: Switch the two DevPartner images using the administrator-installed script.
+        parameters:
+          Version:
+            type: String
+            interpolationType: ENV_VAR
+            allowedPattern: '^[a-f0-9]{40}-[0-9]{1,20}-[0-9]{1,10}$'
+        mainSteps:
+          - name: release
+            action: aws:runShellScript
+            inputs:
+              timeoutSeconds: '780'
+              runCommand:
+                - 'exec /usr/local/sbin/devpartner-release "$SSM_Version"'
+
+  ReleaseRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com'
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Ref GitHubSubject
+      Policies:
+        - PolicyName: DeployDevPartner
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ssm:SendCommand
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${ReleaseCommand}'
+                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${InstanceId}'
+              # GetCommandInvocation has no resource-level IAM permissions.
+              - Effect: Allow
+                Action: ssm:GetCommandInvocation
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: !Ref AWS::Region
+
+Outputs:
+  RoleArn:
+    Value: !GetAtt ReleaseRole.Arn
+  Region:
+    Value: !Ref AWS::Region
+  Target:
+    Value: !Ref InstanceId

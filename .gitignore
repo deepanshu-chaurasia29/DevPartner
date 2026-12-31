@@ -1,12 +1,26 @@
+# Private learning notes, screenshots, reviews and local IDE backups
+/discussions/
+/.local/
+
+# Build outputs and database backups
 backend/target/
 backend/.backups/
 frontend/node_modules/
 frontend/dist/
-deploy/turn/turnserver.conf
-deploy/turn/tls/
-.env
+*.dump
+
+# Deployment templates are versioned. Local credentials and bundles stay private.
+/deploy/**/turnserver.conf
+/deploy/**/tls/
+/deploy/**/*.tar.gz
+/deploy/devpartner-ec2/
+*.env
 .env.*
 !.env.example
+*.pem
+*.key
+
+# Local tools
 *.log
 .idea/
 *.iml

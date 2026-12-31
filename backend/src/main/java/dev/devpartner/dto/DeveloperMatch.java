@@ -4,16 +4,16 @@ import java.util.UUID;
 
 /**
  * A search result identifies a developer who shares skills with the signed-in user.
- * <p>Responsibility — Give the dashboard the developer's name, shared skill count and request state.
+ * <p>Responsibility — Show who matched, how many of the searcher's skills they share and whether they can connect.
  */
-public record DeveloperMatch(UUID developerKey, String username, String name, int sharedSkillCount,
-                             ConnectionState connectionState) {
+public record DeveloperMatch(UUID developerKey, String username, String name, String avatar, int sharedSkillCount,
+                             int searchedSkillCount, double matchPercentage, String confidence, ConnectionState connectionState) {
     /**
      * This state tells search what it can offer for a matched developer.
-     * <p>Responsibility — Show the Connect button or the state of an outgoing request.
+     * <p>Responsibility — Offer a new invitation, review an incoming one or show the sender's status.
      */
     public enum ConnectionState {
-        AVAILABLE, REQUEST_SENT, CLOSED
+        AVAILABLE, VIEW, INCOMING, REQUEST_SENT, CLOSED
     }
 
 }

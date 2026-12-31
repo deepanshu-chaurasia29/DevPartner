@@ -46,6 +46,9 @@ public class ChatMessage {
     @Column(nullable = false, updatable = false, length = 2000)
     private String body;
 
+    @Column(nullable = false)
+    private boolean unread = true;
+
     @CreationTimestamp
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;

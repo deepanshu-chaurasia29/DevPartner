@@ -20,7 +20,7 @@ import java.time.Instant;
 /**
  * A connection request records an invitation and the recipient's decision.
  * <p>Responsibility — Keep the original participants and track whether their invitation is pending,
- * accepted or rejected.
+ * accepted, closed or withdrawn without deleting earlier messages.
  */
 @Entity
 @Table(name = "connection_requests",
@@ -43,18 +43,40 @@ public class ConnectionRequest {
     private Profile recipient;
 
     @CreationTimestamp
-    @Column(name = "created_at", nullable = false, updatable = false)
+    @Column(name = "created_at", nullable = false)
     private Instant createdAt;
 
     @Enumerated(EnumType.STRING)
     @Column(nullable = false, length = 16)
     private Status status = Status.PENDING;
 
+    @Column(length = 160)
+    private String introduction;
+
     protected ConnectionRequest() {}
 
     public ConnectionRequest(Profile sender, Profile recipient) {
+        this(sender, recipient, null);
+    }
+
+    public ConnectionRequest(Profile sender, Profile recipient, String introduction) {
+        this.introduction = introduction;
         this.sender = sender;
         this.recipient = recipient;
+    }
+
+    public void reopen(String purpose) {
+        if (status != Status.WITHDRAWN && status != Status.DISCONNECTED) {
+            throw new IllegalStateException("This invitation cannot be reopened.");
+        }
+        status = Status.PENDING;
+        createdAt = Instant.now();
+        introduction = purpose;
+    }
+
+    public void disconnect() {
+        if (status != Status.ACCEPTED) throw new IllegalStateException("No active connection.");
+        status = Status.DISCONNECTED;
     }
 
     public Profile getSender() {
@@ -77,6 +99,6 @@ public class ConnectionRequest {
      * <p>Responsibility — Provide the states used by the inbox, search and mutual connections list.
      */
     public enum Status {
-        PENDING, ACCEPTED, REJECTED
+        PENDING, ACCEPTED, REJECTED, WITHDRAWN, DISCONNECTED
     }
 }

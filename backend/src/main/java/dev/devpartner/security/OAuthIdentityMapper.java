@@ -22,6 +22,10 @@ public class OAuthIdentityMapper {
             name = StringUtils.hasText(username) ? username : "Developer";
         }
         // Spring resolves GitHub's id and Google's sub to the authenticated principal name.
-        return new AccountIdentity(provider, login.getName(), name, username, avatar);
+        String owner = login.getDetails() instanceof Owner verified ? verified.accountId() : null;
+        return new AccountIdentity(provider, login.getName(), name, username, avatar, principal.getAttribute("email"), owner);
     }
+
+    /** A verified owner. Responsibility — Keep HTTP and WebSocket sessions on the same internal account. */
+    public record Owner(String accountId) implements java.io.Serializable {}
 }

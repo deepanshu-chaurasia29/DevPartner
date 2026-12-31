@@ -15,6 +15,8 @@ import dev.devpartner.repo.ChatMessageRepository;
 import dev.devpartner.repo.ConnectionRequestRepository;
 import dev.devpartner.repo.ProfileRepository;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.annotation.Bean;
@@ -43,6 +45,7 @@ import java.lang.reflect.Type;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Date;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
@@ -57,7 +60,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * These tests run the login callbacks with local Google and GitHub fixtures.
- * <p>Responsibility — Verify sign-in, saved skills, private chat and voice signaling through real connections.
+ * <p>Responsibility — Verify sign-in, saved skills, private connection updates, chat and voice signaling.
  */
 class LoginFlowTest {
     private static final String ID = "local-test-" + UUID.randomUUID();
@@ -158,6 +161,106 @@ class LoginFlowTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"accept", "reject"})
+    void privateConnectionUpdatesFollowEachCommittedChangeOnce(String decision) throws Exception {
+        var provider = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        providerUrl = "http://127.0.0.1:" + provider.getAddress().getPort();
+        var subject = new AtomicReference<String>();
+        String first = "invite-test-" + UUID.randomUUID();
+        String second = "invite-test-" + UUID.randomUUID();
+        String outsider = "invite-test-" + UUID.randomUUID();
+        var names = Map.of(first, "Alice", second, "Bob", outsider, "Observer");
+        respond(provider, "/token", "{\"access_token\":\"fixture-token\",\"token_type\":\"Bearer\"}");
+        respond(provider, "/user", () -> new ObjectMapper().writeValueAsString(Map.of(
+                "id", subject.get(), "login", names.get(subject.get()))));
+        provider.start();
+        var stomp = new WebSocketStompClient(new StandardWebSocketClient());
+        stomp.setDefaultHeartbeat(new long[]{0, 0});
+        try (var app = start()) {
+            String base = "http://127.0.0.1:" + app.getEnvironment().getRequiredProperty("local.server.port");
+            var profiles = app.getBean(ProfileRepository.class);
+            var connections = app.getBean(ConnectionRequestRepository.class);
+            try (var alice = loginFixture(base, subject, first); var bob = loginFixture(base, subject, second);
+                 var other = loginFixture(base, subject, outsider)) {
+                var sender = profiles.findById("github:" + first).orElseThrow();
+                var recipient = profiles.findById("github:" + second).orElseThrow();
+                var aliceSocket = connectChat(stomp, alice);
+                var bobSocket = connectChat(stomp, bob);
+                var otherSocket = connectChat(stomp, other);
+                var aliceUpdates = listenForConnections(aliceSocket);
+                var bobUpdates = listenForConnections(bobSocket);
+                var secondTab = connectChat(stomp, bob);
+                var secondTabUpdates = listenForConnections(secondTab);
+                var otherUpdates = listenForConnections(otherSocket);
+                var inbox = "/api/me/connection-requests";
+                var invite = new ObjectMapper().writeValueAsString(Map.of("recipientKey", recipient.getPublicId()));
+                assertThat(alice.post(inbox, invite)).isEqualTo(409);
+                assertThat(bobUpdates.poll(200, TimeUnit.MILLISECONDS)).isNull();
+
+                var skills = List.of("InviteJava", "InviteSQL", "InviteGit", "InviteReact", "InviteDocker");
+                sender.replaceSkills(skills);
+                recipient.replaceSkills(skills);
+                profiles.saveAll(List.of(sender, recipient));
+                assertThat(alice.post(inbox, invite)).isEqualTo(204);
+                assertConnectionUpdate(bobUpdates, "PENDING", true, "Alice", sender.getPublicId());
+                assertConnectionUpdate(secondTabUpdates, "PENDING", true, "Alice", sender.getPublicId());
+                assertConnectionUpdate(aliceUpdates, "PENDING", false, "Bob", recipient.getPublicId());
+                assertThat(bob.get(inbox).body()).contains(sender.getPublicId().toString());
+                assertThat(alice.post(inbox, invite)).isEqualTo(204);
+
+                // Recover the pending request after changing sockets, without replaying a live event.
+                bobSocket.session().disconnect();
+                var reconnected = connectChat(stomp, bob);
+                var following = listenForConnections(reconnected);
+                assertThat(bob.get(inbox).body()).contains(sender.getPublicId().toString());
+                var path = inbox + "/" + sender.getPublicId() + "/" + decision;
+                assertThat(other.post(path, "")).isEqualTo(404);
+                assertThat(bob.post(path, "")).isEqualTo(204);
+                String status = decision.equals("accept") ? "ACCEPTED" : "REJECTED";
+                assertConnectionUpdate(aliceUpdates, status, false, "Bob", recipient.getPublicId());
+                assertConnectionUpdate(following, status, true, "Alice", sender.getPublicId());
+                assertConnectionUpdate(secondTabUpdates, status, true, "Alice", sender.getPublicId());
+                assertThat(bob.get(inbox).body()).isEqualTo("[]");
+                assertThat(alice.get("/api/me/connections").body().contains(recipient.getPublicId().toString()))
+                        .isEqualTo(decision.equals("accept"));
+                assertThat(bob.post(path, "")).isEqualTo(204);
+                assertThat(aliceUpdates.poll(200, TimeUnit.MILLISECONDS)).isNull();
+                assertThat(following.poll(200, TimeUnit.MILLISECONDS)).isNull();
+                assertThat(secondTabUpdates.poll(200, TimeUnit.MILLISECONDS)).isNull();
+                assertThat(otherUpdates.poll(200, TimeUnit.MILLISECONDS)).isNull();
+                assertThat(bob.logout().statusCode()).isEqualTo(204);
+                reconnected.closed().get(5, TimeUnit.SECONDS);
+                secondTab.closed().get(5, TimeUnit.SECONDS);
+                assertThat(bob.get("/ws/chat").statusCode()).isEqualTo(401);
+                aliceSocket.session().disconnect();
+                otherSocket.session().disconnect();
+            } finally {
+                connections.findBySender_AccountIdAndRecipient_AccountId("github:" + first, "github:" + second)
+                        .ifPresent(connections::delete);
+                profiles.deleteAllById(List.of("github:" + first, "github:" + second, "github:" + outsider));
+            }
+        } finally {
+            stomp.stop();
+            provider.stop(0);
+        }
+    }
+
+    private static BlockingQueue<String> listenForConnections(FixtureSocket socket) throws Exception {
+        var updates = subscribe(socket.session(), "/user/queue/connections");
+        assertThat(subscribe(socket.session(), "/app/connections.ready").poll(5, TimeUnit.SECONDS)).isEqualTo("ready");
+        return updates;
+    }
+
+    private static void assertConnectionUpdate(BlockingQueue<String> updates, String status, boolean incoming,
+                                               String name, UUID developerKey) throws Exception {
+        var frame = updates.poll(5, TimeUnit.SECONDS);
+        assertThat(frame).as("Private update for %s", status).isNotNull().doesNotContain("github:", "accountId");
+        var json = new ObjectMapper();
+        assertThat(json.readTree(frame)).isEqualTo(json.valueToTree(Map.of(
+                "status", status, "incoming", incoming, "name", name, "developerKey", developerKey.toString())));
+    }
+
     @Test
     void chatRequiresAcceptanceAndDeliversSavedMessagesToBothPrivateQueues() throws Exception {
         var provider = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -195,6 +298,9 @@ class LoginFlowTest {
                 var aliceMessages = subscribe(aliceSocket.session(), "/user/queue/chat");
                 var aliceErrors = subscribe(aliceSocket.session(), "/user/queue/chat-errors");
                 var bobMessages = subscribe(bobSocket.session(), "/user/queue/chat");
+                var secondTab = connectChat(stomp, bob);
+                var secondTabMessages = subscribe(secondTab.session(), "/user/queue/chat");
+                awaitReady(secondTab.session());
                 var otherMessages = subscribe(otherSocket.session(), "/user/queue/chat");
                 awaitReady(aliceSocket.session());
                 awaitReady(bobSocket.session());
@@ -210,16 +316,20 @@ class LoginFlowTest {
                 sendChat(aliceSocket.session(), payload);
                 var delivered = bobMessages.poll(5, TimeUnit.SECONDS);
                 assertThat(delivered).contains("Hello from Alice").doesNotContain(sender.getAccountId());
+                assertThat(secondTabMessages.poll(5, TimeUnit.SECONDS)).isEqualTo(delivered);
                 assertThat(aliceMessages.poll(5, TimeUnit.SECONDS)).isEqualTo(delivered);
                 sendChat(aliceSocket.session(), payload);
                 assertThat(aliceMessages.poll(5, TimeUnit.SECONDS)).isEqualTo(delivered);
                 assertThat(bobMessages.poll(250, TimeUnit.MILLISECONDS)).isNull();
+                assertThat(secondTabMessages.poll(250, TimeUnit.MILLISECONDS)).isNull();
                 assertThat(otherMessages.poll(250, TimeUnit.MILLISECONDS)).isNull();
 
                 sendChat(bobSocket.session(), json.writeValueAsString(Map.of(
                         "recipientKey", sender.getPublicId(), "clientMessageId", reply, "body", "Hello from Bob")));
                 assertThat(aliceMessages.poll(5, TimeUnit.SECONDS)).contains("Hello from Bob");
                 assertThat(bobMessages.poll(5, TimeUnit.SECONDS)).contains("Hello from Bob");
+                assertThat(secondTabMessages.poll(5, TimeUnit.SECONDS)).contains("Hello from Bob");
+                secondTab.session().disconnect();
                 var history = json.readTree(bob.get(bobHistory).body()).path("messages");
                 assertThat(history.size()).isEqualTo(2);
                 assertThat(history.get(0).path("body").asString()).isEqualTo("Hello from Alice");
@@ -465,12 +575,19 @@ class LoginFlowTest {
 
     /**
      * This browser fixture keeps the actual test user's HTTP session cookie.
-     * <p>Responsibility — Use the saved login for history reads and sign-out in the chat test.
+     * <p>Responsibility — Use the saved login for API requests and sign-out during live updates.
      */
     private record FixtureBrowser(HttpClient client, CookieManager cookies, String base, String csrf)
             implements AutoCloseable {
         HttpResponse<String> get(String path) throws Exception {
             return client.send(HttpRequest.newBuilder(URI.create(base + path)).build(), HttpResponse.BodyHandlers.ofString());
+        }
+
+        int post(String path, String body) throws Exception {
+            var request = HttpRequest.newBuilder(URI.create(base + path)).header("X-CSRF-TOKEN", csrf)
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(body)).build();
+            return client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode();
         }
 
         HttpResponse<Void> logout() throws Exception {
@@ -515,11 +632,14 @@ class LoginFlowTest {
             if (firstVisit) {
                 assertThat(body.at("/user/skills").size()).isZero();
                 // Save, swap two existing values, then confirm the order after a new login.
+                String original = "[]";
                 for (String ordered : new String[]{"[\"JavaScript\",\"Java\"]", skills}) {
                     var save = HttpRequest.newBuilder(URI.create(base + "/api/me/skills"))
                             .header("X-CSRF-TOKEN", body.get("csrfToken").asString())
                             .header("Content-Type", "application/json")
-                            .PUT(HttpRequest.BodyPublishers.ofString("{\"skills\":" + ordered + "}")).build();
+                            .PUT(HttpRequest.BodyPublishers.ofString("{\"skills\":" + ordered
+                                    + ",\"originalSkills\":" + original + "}")).build();
+                    original = ordered;
                     var response = browser.send(save, HttpResponse.BodyHandlers.ofString());
                     assertThat(response.statusCode()).isEqualTo(200);
                     assertThat(new ObjectMapper().readTree(response.body()).get("skills").toString()).isEqualTo(ordered);

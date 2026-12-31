@@ -3,6 +3,10 @@ package dev.devpartner.config;
 import dev.devpartner.security.OAuthLoginFailureHandler;
 import dev.devpartner.security.OAuthLoginSuccessHandler;
 import dev.devpartner.security.OAuthLoopbackOriginFilter;
+import dev.devpartner.security.LinkRequests;
+import org.springframework.security.config.ObjectPostProcessor;
+import org.springframework.security.oauth2.client.web.OAuth2LoginAuthenticationFilter;
+import org.springframework.security.web.context.RequestAttributeSecurityContextRepository;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -57,7 +61,7 @@ class SecurityConfig {
 
     @Bean
     SecurityFilterChain security(HttpSecurity http, OAuthLoginSuccessHandler onLogin, OAuthLoginFailureHandler onFailure,
-                                 @Value("${app.origin}") String origin) throws Exception {
+                                 LinkRequests links, @Value("${app.origin}") String origin) throws Exception {
         return http
                 .addFilterBefore(new OAuthLoopbackOriginFilter(origin), OAuth2AuthorizationRequestRedirectFilter.class)
                 .authorizeHttpRequests(routes -> routes
@@ -68,6 +72,15 @@ class SecurityConfig {
                         new HttpStatusEntryPoint(HttpStatus.UNAUTHORIZED)))
                 .oauth2Login(oauth -> oauth
                         .loginPage(origin + "/")
+                        .authorizationEndpoint(endpoint -> endpoint.authorizationRequestRepository(links))
+                        .withObjectPostProcessor(new ObjectPostProcessor<OAuth2LoginAuthenticationFilter>() {
+                            @Override
+                            public <O extends OAuth2LoginAuthenticationFilter> O postProcess(O filter) {
+                                // Only the ordinary login success handler may replace the session owner.
+                                filter.setSecurityContextRepository(new RequestAttributeSecurityContextRepository());
+                                return filter;
+                            }
+                        })
                         .successHandler(onLogin)
                         .failureHandler(onFailure))
                 .logout(logout -> logout.logoutUrl("/api/logout")

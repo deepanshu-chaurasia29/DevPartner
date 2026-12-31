@@ -1,5 +1,6 @@
 package dev.devpartner.controller;
 
+import lombok.RequiredArgsConstructor;
 import dev.devpartner.dto.VoiceIceConfiguration;
 import dev.devpartner.dto.VoiceSignal;
 import dev.devpartner.security.OAuthIdentityMapper;
@@ -24,14 +25,10 @@ import java.util.UUID;
  * <p>Responsibility — Pass actions to the call service with the verified user and socket identity.
  */
 @RestController
+@RequiredArgsConstructor
 public class VoiceCallController {
     private final VoiceCallService calls;
     private final OAuthIdentityMapper identities;
-
-    public VoiceCallController(VoiceCallService calls, OAuthIdentityMapper identities) {
-        this.calls = calls;
-        this.identities = identities;
-    }
 
     @SubscribeMapping("/voice.ready")
     public String ready() {

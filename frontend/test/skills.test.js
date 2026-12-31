@@ -1,6 +1,19 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { addSkills } from '../src/skills.js'
+import { addSkills, missingProfileSkills, searchSkills } from '../src/features/skills/skills.js'
+
+test('Discover counts distinct valid skills and folds legacy spacing and case', () => {
+  const skills = ['Java', 'JAVA', 'Spring Boot', 'SpringBoot', 'C++', 'C#', '[]']
+  assert.deepEqual(searchSkills(skills), ['Java', 'Spring Boot', 'C++', 'C#'])
+  assert.deepEqual(searchSkills(['[]', '{}', ' ']), [])
+  assert.deepEqual(searchSkills([]), [])
+})
+
+test('one skill can be searched while profile completion still suggests five', () => {
+  assert.deepEqual(searchSkills(['Java']), ['Java'])
+  assert.equal(missingProfileSkills(['Java']), 4)
+  assert.equal(missingProfileSkills(['Java', 'Git', 'Maven', 'C++', 'React']), 0)
+})
 
 test('adds one box per skill and preserves input order', () => {
   const { skills } = addSkills([], 'Java')

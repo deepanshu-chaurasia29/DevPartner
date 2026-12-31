@@ -20,6 +20,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 @SpringBootTest
 class ProfileServiceTest {
     @Autowired ProfileService profiles;
+    @Autowired ProfileEditorService editor;
     @Autowired ProfileRepository repository;
     @Autowired TransactionTemplate transactions;
 
@@ -30,11 +31,11 @@ class ProfileServiceTest {
             profiles.signIn(account);
             assertThat(profiles.currentProfile(account).skills()).isEmpty();
 
-            profiles.updateSkills(account, List.of("Java", "SpringBoot", " JAVA ", "C++", "C#"));
+            profiles.updateSkills(account, List.of("Java", "SpringBoot", " JAVA ", "C++", "C#"), List.of());
             assertThat(profiles.currentProfile(account).skills())
                     .containsExactly("Java", "SpringBoot", "C++", "C#");
 
-            profiles.updateSkills(account, List.of("C++", "SpringBoot", "Java"));
+            profiles.updateSkills(account, List.of("C++", "SpringBoot", "Java"), profiles.currentProfile(account).skills());
             var returning = new AccountIdentity(account.provider(), account.subject(), "New name", null, null);
             profiles.signIn(returning);
             var stored = repository.findById(account.accountId()).orElseThrow();
@@ -46,14 +47,32 @@ class ProfileServiceTest {
     }
 
     @Test
+    void keepsEditsWhenAnOAuthAccountSignsInAgain() {
+        var user = new AccountIdentity("google", "test-" + UUID.randomUUID(), "Student", null, "https://example.org/a");
+        try {
+            profiles.signIn(user);
+            editor.update(user, new dev.devpartner.dto.UpdateProfileRequest(
+                    "Sam", "Developer", "Patna", "Learning Java", "Build with Maven", 0L, ""));
+            profiles.signIn(new AccountIdentity("google", user.subject(), "Provider", null, "https://example.org/b"));
+            var saved = profiles.currentProfile(user);
+            assertThat(saved.name()).isEqualTo("Sam");
+            assertThat(saved.avatar()).isEmpty();
+            assertThat(saved.location()).isEqualTo("Patna");
+            assertThat(saved.revision()).isEqualTo(1);
+        } finally {
+            repository.deleteById(user.accountId());
+        }
+    }
+
+    @Test
     void rollbackRestoresOrderedSkillsAfterChangesAreFlushed() {
         var account = new AccountIdentity("github", "test-" + UUID.randomUUID(), "Student", "student", null);
         var original = List.of("Java", "JavaScript");
         try {
             profiles.signIn(account);
-            profiles.updateSkills(account, original);
+            profiles.updateSkills(account, original, List.of());
             transactions.executeWithoutResult(status -> {
-                profiles.updateSkills(account, List.of("JavaScript", "SpringBoot"));
+                profiles.updateSkills(account, List.of("JavaScript", "SpringBoot"), original);
                 repository.flush();
                 status.setRollbackOnly();
             });

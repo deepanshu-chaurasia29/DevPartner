@@ -21,6 +21,7 @@ public class ChatWebSocketSecurityConfig {
                 .simpTypeMatchers(SimpMessageType.CONNECT, SimpMessageType.DISCONNECT,
                         SimpMessageType.UNSUBSCRIBE, SimpMessageType.HEARTBEAT).authenticated()
                 .simpSubscribeDestMatchers("/user/queue/chat", "/user/queue/chat-errors", "/app/chat.ready",
+                        "/user/queue/connections", "/app/connections.ready",
                         "/user/queue/voice", "/app/voice.ready").authenticated()
                 .simpMessageDestMatchers("/app/chat.send", "/app/voice.signal").authenticated()
                 .anyMessage().denyAll()

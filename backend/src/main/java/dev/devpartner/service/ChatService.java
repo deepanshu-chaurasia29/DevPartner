@@ -1,5 +1,6 @@
 package dev.devpartner.service;
 
+import lombok.RequiredArgsConstructor;
 import dev.devpartner.dao.ProfileDao;
 import dev.devpartner.dto.ChatHistory;
 import dev.devpartner.dto.ChatMessageView;
@@ -22,6 +23,7 @@ import static dev.devpartner.model.ConnectionRequest.Status.ACCEPTED;
  * <p>Responsibility — Check both participants before loading history or saving a message.
  */
 @Service
+@RequiredArgsConstructor
 public class ChatService {
     private static final int PAGE_SIZE = 50;
     private static final int MAX_BODY_LENGTH = 2000;
@@ -29,12 +31,6 @@ public class ChatService {
     private final ProfileDao profiles;
     private final ConnectionRequestRepository connections;
     private final ChatMessageRepository messages;
-
-    public ChatService(ProfileDao profiles, ConnectionRequestRepository connections, ChatMessageRepository messages) {
-        this.profiles = profiles;
-        this.connections = connections;
-        this.messages = messages;
-    }
 
     @Transactional(readOnly = true)
     public ChatHistory history(String accountId, UUID partnerKey, Long before) {
@@ -61,6 +57,9 @@ public class ChatService {
         var recipient = participants.stream().filter(p -> input.recipientKey().equals(p.getPublicId())).findFirst()
                 .orElseThrow(ChatService::chatUnavailable);
         requireConnection(accountId, recipient.getAccountId());
+        if (!recipient.getPrivacy().allowsMessages()) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "This developer has paused new messages.");
+        }
 
         var existing = messages.findBySender_AccountIdAndClientMessageId(accountId, input.clientMessageId());
         if (existing.isPresent()) {
@@ -72,6 +71,16 @@ public class ChatService {
         }
         var saved = messages.save(new ChatMessage(sender, recipient, input.clientMessageId(), body));
         return new SavedSend(recipient.getAccountId(), ChatMessageView.from(saved), true);
+    }
+
+    @Transactional
+    public boolean markRead(String owner, UUID key, long through) {
+        String partner = profiles.findByPublicId(key).orElseThrow(ChatService::chatUnavailable).getAccountId();
+        requireConnection(owner, partner);
+        if (!messages.existsByIdAndRecipient_AccountIdAndSender_AccountId(through, owner, partner)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Choose a received message.");
+        }
+        return messages.markRead(owner, partner, through) > 0;
     }
 
     private void requireConnection(String accountId, String partnerId) {

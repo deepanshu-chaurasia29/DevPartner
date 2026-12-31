@@ -1,0 +1,10 @@
+# Generated bundle and private server files
+*.tar.gz
+*.dump
+.env
+api.env
+db.env
+turnserver.conf
+tls/
+site/
+acme/

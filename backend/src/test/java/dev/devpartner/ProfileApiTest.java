@@ -1,7 +1,9 @@
 package dev.devpartner;
 
 import dev.devpartner.model.AccountIdentity;
+import dev.devpartner.model.ConnectionRequest;
 import dev.devpartner.model.Profile;
+import dev.devpartner.repo.ConnectionRequestRepository;
 import dev.devpartner.repo.ProfileRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -17,6 +19,7 @@ import org.springframework.test.web.servlet.request.RequestPostProcessor;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.context.WebApplicationContext;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 
@@ -43,6 +46,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 class ProfileApiTest {
     @Autowired ClientRegistrationRepository clients;
     @Autowired ProfileRepository profiles;
+    @Autowired ConnectionRequestRepository invitations;
     MockMvc mvc;
 
     @BeforeEach
@@ -71,6 +75,7 @@ class ProfileApiTest {
         mvc.perform(get("/api/me/matches")).andExpect(status().isUnauthorized());
         mvc.perform(get("/api/me/connection-requests")).andExpect(status().isUnauthorized());
         mvc.perform(get("/api/me/connections")).andExpect(status().isUnauthorized());
+        mvc.perform(get("/ws/chat")).andExpect(status().isUnauthorized());
     }
 
     @ParameterizedTest
@@ -107,6 +112,84 @@ class ProfileApiTest {
                 .andExpect(status().isForbidden());
         mvc.perform(post("/api/logout").with(github("12"))).andExpect(status().isForbidden());
         mvc.perform(post("/api/logout").with(github("12")).with(csrf())).andExpect(status().isNoContent());
+    }
+
+    @Test
+    void studentAndAccountWritesRequireAnAuthenticatedOwnerAndCsrf() throws Exception {
+        mvc.perform(put("/api/me/student").with(csrf()).contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(put("/api/me/student").with(github("student")).contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isForbidden());
+        mvc.perform(post("/api/me/accounts/google/link").with(github("student"))).andExpect(status().isForbidden());
+        mvc.perform(post("/api/me/accounts/github/disconnect").with(github("student"))).andExpect(status().isForbidden());
+        mvc.perform(get("/api/profiles/" + UUID.randomUUID() + "/resume")).andExpect(status().isUnauthorized());
+        mvc.perform(delete("/api/me/files/cover").with(github("student"))).andExpect(status().isForbidden());
+    }
+
+    @Test
+    void profileEditsNeedASessionAndCsrfAndRejectStaleChanges() throws Exception {
+        String body = """
+                {"name":"  Priya D'Souza  ","headline":"Java developer","location":"New Delhi",
+                "bio":"Building APIs","learningGoal":"Learn Maven","revision":0}
+                """;
+        mvc.perform(put("/api/me/profile").with(csrf()).contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(put("/api/me/profile").with(github("edit")).contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isForbidden());
+        mvc.perform(put("/api/me/profile").with(github("edit")).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.name").value("Priya D'Souza"))
+                .andExpect(jsonPath("$.revision").value(1)).andExpect(jsonPath("$.username").value("coder"));
+        mvc.perform(put("/api/me/profile").with(github("edit")).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON).content(body.replace("Priya", "Another")))
+                .andExpect(status().isConflict());
+        mvc.perform(put("/api/me/skills").with(github("edit")).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"skills\":[\"Maven\",\"GitHub\"]}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.name").value("Priya D'Souza"));
+        mvc.perform(get("/api/session").with(github("edit")))
+                .andExpect(jsonPath("$.user.learningGoal").value("Learn Maven"))
+                .andExpect(jsonPath("$.user.location").value("New Delhi"))
+                .andExpect(jsonPath("$.user.headline").value("Java developer"));
+        mvc.perform(get("/api/session").with(github("other")))
+                .andExpect(jsonPath("$.user.name").value("coder")).andExpect(jsonPath("$.user.location").isEmpty());
+    }
+
+    @Test
+    void invalidDetailsAndPhotosAreRejectedBeforeWriting() throws Exception {
+        for (String fields : List.of("\"name\":\"   \"", "\"name\":\"123\"", "\"name\":\"<>\"",
+                "\"name\":\"Name\",\"bio\":\"" + "a".repeat(401) + "\"",
+                "\"name\":\"Name\",\"location\":\"<tag>\"",
+                "\"name\":\"Name\",\"learningGoal\":\"" + "a".repeat(161) + "\"",
+                "\"name\":\"Name\",\"headline\":\"" + "a".repeat(81) + "\"",
+                "\"name\":\"Name\",\"photo\":\"https://example.org/file\"",
+                "\"name\":\"Name\",\"photo\":\"data:image/jpeg;base64,SGVsbG8=\"")) {
+            mvc.perform(put("/api/me/profile").with(github("invalid")).with(csrf())
+                            .contentType(MediaType.APPLICATION_JSON).content("{\"revision\":0," + fields + "}"))
+                    .andExpect(status().isBadRequest());
+        }
+        mvc.perform(get("/api/session").with(github("invalid"))).andExpect(jsonPath("$.user.revision").value(0));
+    }
+
+    @Test
+    void onlySignedInUsersCanReadAStoredPhotoAndOnlyItsOwnerCanRemoveIt() throws Exception {
+        var output = new java.io.ByteArrayOutputStream();
+        var image = new java.awt.image.BufferedImage(100, 100, java.awt.image.BufferedImage.TYPE_INT_RGB);
+        javax.imageio.ImageIO.write(image, "jpeg", output);
+        String photo = "data:image/jpeg;base64," + java.util.Base64.getEncoder().encodeToString(output.toByteArray());
+        mvc.perform(put("/api/me/profile").with(github("photo")).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"Maya\",\"revision\":0,\"photo\":\"" + photo + "\"}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.avatar", startsWith("/api/photos/")));
+        var owner = profiles.findById("github:test-photo").orElseThrow();
+        var url = owner.getAvatarUrl();
+        mvc.perform(get(url)).andExpect(status().isUnauthorized());
+        String remove = "{\"name\":\"New name\",\"revision\":0,\"photo\":\"\"}";
+        mvc.perform(put("/api/me/profile").with(github("other")).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+                .content(remove)).andExpect(status().isOk());
+        mvc.perform(get(url).with(github("other"))).andExpect(status().isOk())
+                .andExpect(content().contentType(MediaType.IMAGE_JPEG));
+        mvc.perform(put("/api/me/profile").with(github("photo")).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+                .content(remove.replace(":0", ":1"))).andExpect(status().isOk()).andExpect(jsonPath("$.avatar").isEmpty());
+        mvc.perform(get(url).with(github("other"))).andExpect(status().isNotFound());
     }
 
     @Test
@@ -156,7 +239,60 @@ class ProfileApiTest {
     }
 
     @Test
-    void searchReturnsOtherAccountsWithFiveDistinctSharedSkills() throws Exception {
+    void personalisedSearchUsesSessionIdentityAndProtectsFeedback() throws Exception {
+        saveCandidate("github","test-engine","viewer",List.of("Java"));
+        var partner=saveCandidate("github","test-expert","expert",List.of("JavaScript"));
+        String body="{\"mode\":\"PROJECT\",\"required\":\"JS\"}";
+        mvc.perform(post("/api/me/discovery").with(csrf()).contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(post("/api/me/discovery").with(github("engine")).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.results[0].developerKey").value(partner.toString()))
+                .andExpect(jsonPath("$.results[0].compatibility.matching[0]").value("JavaScript"))
+                .andExpect(jsonPath("$.results[0].email").doesNotExist())
+                .andExpect(content().string(not(containsString("github:test-expert"))));
+        mvc.perform(post("/api/me/discovery/"+partner+"/SAVE").with(github("engine"))).andExpect(status().isForbidden());
+        mvc.perform(post("/api/me/discovery/"+partner+"/WORKED").with(github("engine")).with(csrf()))
+                .andExpect(status().isConflict());
+        mvc.perform(post("/api/me/discovery").with(github("engine")).with(csrf())
+                .contentType(MediaType.APPLICATION_JSON).content("{\"mode\":\"OPEN\",\"minimum\":101}"))
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void rejectsFractionalSearchFieldsInsteadOfTruncatingThem() throws Exception {
+        saveCandidate("github", "test-whole", "viewer", List.of("Java"));
+        for (String field : List.of("minimum", "page")) {
+            mvc.perform(post("/api/me/discovery").with(github("whole")).with(csrf())
+                            .contentType(MediaType.APPLICATION_JSON).content("{\"" + field + "\":0.5}"))
+                    .andExpect(status().isBadRequest());
+        }
+    }
+
+    @Test
+    void pagesTiedMatchesInStablePublicKeyOrder() throws Exception {
+        var skills = List.of("PageJava", "PageDocker", "PageSQL", "PageGit", "PageLinux");
+        saveCandidate("github", "test-pager", "viewer", skills);
+        var keys = new ArrayList<String>();
+        for (int i = 0; i < 23; i++) {
+            keys.add(saveCandidate("github", "page-" + i, "person" + i, skills).toString());
+        }
+        keys.sort(String::compareTo);
+        for (int page : List.of(0, 1, 0)) {
+            var result = mvc.perform(get("/api/me/matches").param("page", Integer.toString(page)).with(github("pager")))
+                    .andExpect(status().isOk())
+                    .andExpect(header().string("X-Has-Next", Boolean.toString(page == 0)));
+            var expected = page == 0 ? keys.subList(0, 20) : keys.subList(20, 23);
+            result.andExpect(jsonPath("$.length()").value(expected.size()));
+            for (int i = 0; i < expected.size(); i++) {
+                result.andExpect(jsonPath("$[" + i + "].developerKey").value(expected.get(i)));
+            }
+        }
+        mvc.perform(get("/api/me/matches?page=-1").with(github("pager"))).andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void searchRanksByDistinctSharedSkillsAndIgnoresInvalidOrDuplicateTags() throws Exception {
         var five = List.of("MatchLanguage", "MatchSQL", "MatchSpringBoot", "MatchC++", "MatchDocker");
         var six = List.of("MatchLanguage", "MatchSQL", "MatchSpringBoot", "MatchC++", "MatchDocker", "MatchGit");
         saveCandidate("github", "test-search-viewer", "viewer", six);
@@ -170,22 +306,97 @@ class ProfileApiTest {
 
         mvc.perform(get("/api/me/matches").with(github("search-viewer")))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.length()").value(3))
+                .andExpect(jsonPath("$.length()").value(4))
                 .andExpect(jsonPath("$[0].name").value("test-search-six display"))
                 .andExpect(jsonPath("$[0].sharedSkillCount").value(6))
+                .andExpect(jsonPath("$[0].matchPercentage").value(100.0))
                 .andExpect(jsonPath("$[1].sharedSkillCount").value(5))
                 .andExpect(jsonPath("$[2].sharedSkillCount").value(5))
+                .andExpect(jsonPath("$[3].sharedSkillCount").value(4))
+                .andExpect(jsonPath("$[3].searchedSkillCount").value(6))
+                .andExpect(jsonPath("$[3].matchPercentage").value(80.0))
                 .andExpect(jsonPath("$[*].name", containsInAnyOrder(
-                        "test-search-six display", "five-skills display", "test-search-five display")))
+                        "test-search-six display", "five-skills display", "test-search-five display", "only-four display")))
                 .andExpect(jsonPath("$[*].username", hasItem("five-skills")))
                 .andExpect(jsonPath("$[*].accountId").isEmpty())
                 .andExpect(content().string(not(containsString("google:test-search-six"))));
         mvc.perform(get("/api/me/matches").with(github("search-four")))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$").isEmpty());
+                .andExpect(jsonPath("$[*].name", containsInAnyOrder(
+                        "viewer display", "test-search-six display", "five-skills display", "test-search-five display")))
+                .andExpect(jsonPath("$[0].searchedSkillCount").value(4))
+                .andExpect(jsonPath("$[0].matchPercentage").value(800.0 / 9));
         mvc.perform(get("/api/me/matches").with(github("search-missing")))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$").isEmpty());
+    }
+
+    @Test
+    void diceIsSymmetricAndExactlySixtyPercentSenderCoverageCanConnect() throws Exception {
+        var first = saveCandidate("github", "test-ratio", "searcher",
+                List.of("RatioSQL", "RatioJava", "RatioGit", "RatioRuby"));
+        var second = saveCandidate("github", "test-more", "partner",
+                List.of("ratiosql", "RatioJava", "RatioGit", "RatioCloud", "RatioDocker"));
+        mvc.perform(get("/api/me/matches").with(github("ratio")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(1))
+                .andExpect(jsonPath("$[0].developerKey").value(second.toString()))
+                .andExpect(jsonPath("$[0].sharedSkillCount").value(3))
+                .andExpect(jsonPath("$[0].searchedSkillCount").value(4))
+                .andExpect(jsonPath("$[0].matchPercentage").value(600.0 / 9));
+        mvc.perform(get("/api/me/matches").with(github("more")))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(1))
+                .andExpect(jsonPath("$[0].matchPercentage").value(600.0 / 9));
+        mvc.perform(get("/api/profiles/" + first).with(github("more")))
+                .andExpect(jsonPath("$.sharedSkillCount").value(3))
+                .andExpect(jsonPath("$.searchedSkillCount").value(5))
+                .andExpect(jsonPath("$.matchPercentage").value(600.0 / 9))
+                .andExpect(jsonPath("$.relationship").value("available"));
+        mvc.perform(get("/api/profiles/" + second).with(github("ratio")))
+                .andExpect(jsonPath("$.matchPercentage").value(600.0 / 9))
+                .andExpect(jsonPath("$.relationship").value("available"));
+        mvc.perform(post("/api/me/connection-requests").with(github("more")).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON).content(requestBody(first)))
+                .andExpect(status().isNoContent());
+        mvc.perform(post("/api/me/connection-requests/" + second + "/accept").with(github("ratio")).with(csrf()))
+                .andExpect(status().isNoContent());
+        mvc.perform(get("/api/profiles/" + first).with(github("more")))
+                .andExpect(jsonPath("$.relationship").value("connected"))
+                .andExpect(jsonPath("$.matchPercentage").value(600.0 / 9));
+    }
+
+    @Test
+    void fourOfSevenIsVisibleOnTheProfileButCannotStartAConnection() throws Exception {
+        var skills = List.of("RatioA","RatioB","RatioC","RatioD","RatioE","RatioF","RatioG");
+        var owner = saveCandidate("github", "test-seven", "seven", skills);
+        var other = saveCandidate("github", "test-four", "four", skills.subList(0,4));
+        mvc.perform(get("/api/me/matches").with(github("seven")))
+                .andExpect(status().isOk()).andExpect(jsonPath("$[0].connectionState").value("VIEW"))
+                .andExpect(jsonPath("$[0].confidence").value("MODERATE"));
+        mvc.perform(get("/api/profiles/" + other).with(github("seven")))
+                .andExpect(jsonPath("$.matchPercentage").value(800.0 / 11))
+                .andExpect(jsonPath("$.relationship").value("unmatched"));
+        mvc.perform(get("/api/profiles/" + owner).with(github("seven")))
+                .andExpect(jsonPath("$.matchPercentage").doesNotExist());
+        mvc.perform(post("/api/me/connection-requests").with(github("seven")).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON).content(requestBody(other)))
+                .andExpect(status().isConflict());
+    }
+
+    @Test
+    void oneValidSkillIsDiscoverableWithLowConfidenceButAnEmptyListCannotSearch() throws Exception {
+        var solo = saveCandidate("github", "test-solo", "solo", List.of("SoloLang"));
+        saveCandidate("github", "test-empty", "empty", List.of());
+        saveCandidate("google", "test-extras", "extras", List.of("SoloLang", "Extras"));
+        mvc.perform(get("/api/me/matches").with(github("solo")))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(1))
+                .andExpect(jsonPath("$[0].matchPercentage").value(200.0 / 3))
+                .andExpect(jsonPath("$[0].confidence").value("LOW"));
+        mvc.perform(get("/api/me/matches").with(github("empty")))
+                .andExpect(status().isOk()).andExpect(jsonPath("$").isEmpty());
+        mvc.perform(get("/api/profiles/" + solo).with(github("empty")))
+                .andExpect(jsonPath("$.matchPercentage").doesNotExist())
+                .andExpect(jsonPath("$.relationship").value("unmatched"));
     }
 
     @ParameterizedTest
@@ -195,7 +406,7 @@ class ProfileApiTest {
         var ownKey = saveCandidate("github", "test-sender", "sender-handle", ownSkills);
         var recipientKey = saveCandidate("google", "test-recipient", null,
                 List.of("javaRequester", "DOCKERREQUESTER", "SQLRequester", "GitRequester", "springbootrequester"));
-        var unrelatedKey = saveCandidate("github", "test-unrelated", "outsider", ownSkills.subList(0, 4));
+        var unrelatedKey = saveCandidate("github", "test-unrelated", "outsider", ownSkills.subList(0, 2));
 
         var recipient = oidcLogin().clientRegistration(clients.findByRegistrationId("google"))
                 .idToken(token -> token.subject("test-recipient"));
@@ -247,9 +458,13 @@ class ProfileApiTest {
                 .andExpect(status().isOk()).andExpect(jsonPath("$").isEmpty());
 
         if (reciprocal) {
+            mvc.perform(get("/api/me/matches").with(recipient))
+                    .andExpect(jsonPath("$[0].connectionState").value("INCOMING"));
             mvc.perform(post("/api/me/connection-requests").with(recipient).with(csrf())
                             .contentType(MediaType.APPLICATION_JSON).content(requestBody(ownKey)))
-                    .andExpect(status().isNoContent());
+                    .andExpect(status().isConflict());
+            mvc.perform(get("/api/me/connection-requests").with(github("sender")))
+                    .andExpect(jsonPath("$").isEmpty());
         }
         for (int attempt = 0; attempt < 2; attempt++) {
             mvc.perform(post(acceptPath).with(recipient).with(csrf())).andExpect(status().isNoContent());
@@ -273,12 +488,16 @@ class ProfileApiTest {
         var newDeveloper = saveCandidate("github", "test-new-discovery", "new-developer", ownSkills);
         mvc.perform(get("/api/me/matches").with(github("sender")))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.length()").value(1))
+                .andExpect(jsonPath("$.length()").value(2))
+                .andExpect(jsonPath("$[1].developerKey").value(unrelatedKey.toString()))
+                .andExpect(jsonPath("$[1].connectionState").value("VIEW"))
                 .andExpect(jsonPath("$[0].developerKey").value(newDeveloper.toString()))
                 .andExpect(jsonPath("$[0].connectionState").value("AVAILABLE"));
         mvc.perform(get("/api/me/matches").with(recipient))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.length()").value(1))
+                .andExpect(jsonPath("$.length()").value(2))
+                .andExpect(jsonPath("$[1].developerKey").value(unrelatedKey.toString()))
+                .andExpect(jsonPath("$[1].connectionState").value("VIEW"))
                 .andExpect(jsonPath("$[0].developerKey").value(newDeveloper.toString()))
                 .andExpect(jsonPath("$[0].connectionState").value("AVAILABLE"));
     }
@@ -352,11 +571,45 @@ class ProfileApiTest {
     }
 
     @Test
+    void rejectingOldCrossedInvitationsPreventsALateAcceptance() throws Exception {
+        var skills = List.of("Java", "SQL", "Git", "C++", "Rust");
+        var one = saveCandidate("github", "test-one", "one", skills);
+        var two = saveCandidate("github", "test-two", "two", skills);
+        var a = profiles.findByPublicId(one).orElseThrow();
+        var b = profiles.findByPublicId(two).orElseThrow();
+        invitations.save(new ConnectionRequest(a, b));
+        invitations.save(new ConnectionRequest(b, a));
+        mvc.perform(post("/api/me/connection-requests/" + one + "/reject").with(github("two")).with(csrf()))
+                .andExpect(status().isNoContent());
+        mvc.perform(post("/api/me/connection-requests/" + two + "/accept").with(github("one")).with(csrf()))
+                .andExpect(status().isConflict());
+        for (String id : List.of("one", "two")) {
+            mvc.perform(get("/api/me/connections").with(github(id))).andExpect(jsonPath("$").isEmpty());
+            mvc.perform(get("/api/me/connection-requests").with(github(id))).andExpect(jsonPath("$").isEmpty());
+        }
+    }
+
+    @Test
+    void staleEditorsMustReviewTheSavedSkillsBeforeReplacingThem() throws Exception {
+        saveCandidate("github", "test-tabs", "tabs", List.of("Java", "Rust"));
+        for (String stale : List.of("{\"skills\":[\"Go\"]}", "{\"skills\":[\"Go\"],\"originalSkills\":[\"Java\"]}")) {
+            mvc.perform(put("/api/me/skills").with(github("tabs")).with(csrf())
+                            .contentType(MediaType.APPLICATION_JSON).content(stale))
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.current.skills[1]").value("Rust"));
+        }
+        mvc.perform(get("/api/session").with(github("tabs"))).andExpect(jsonPath("$.user.skills[1]").value("Rust"));
+    }
+
+    @Test
     void replacesSkillsAtomicallyAndRejectsEmptyOrMalformedUpdates() throws Exception {
         mvc.perform(get("/api/session").with(github("31"))).andExpect(status().isOk());
+        String original = "[]";
         for (String skill : new String[]{"Java", "Go"}) {
             mvc.perform(put("/api/me/skills").with(github("31")).with(csrf()).contentType(MediaType.APPLICATION_JSON)
-                    .content("{\"skills\":[\"" + skill + "\"]}")).andExpect(status().isOk());
+                    .content("{\"skills\":[\"" + skill + "\"],\"originalSkills\":" + original + "}"))
+                    .andExpect(status().isOk());
+            original = "[\"" + skill + "\"]";
         }
         for (String invalid : new String[]{"[]", "[null]", "[\"  \"]", "[\"Java,Go\"]",
                 "[\"" + "x".repeat(41) + "\"]", "[ " + "\"a\",".repeat(30) + "\"b\"]"}) {

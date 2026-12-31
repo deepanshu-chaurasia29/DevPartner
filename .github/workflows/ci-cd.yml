@@ -1,0 +1,306 @@
+name: DevPartner CI/CD
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Choose setup to get the AWS trust value, or release to update EC2
+        type: choice
+        required: true
+        default: setup
+        options: [setup, release]
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Spring Boot and PostgreSQL
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: devpartner_ci
+          POSTGRES_DB: devpartner_test
+          POSTGRES_PASSWORD: ci-${{ github.run_id }}-${{ github.run_attempt }}
+        ports:
+          - '127.0.0.1:5432:5432'
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U devpartner_ci -d devpartner_test"
+          --health-interval 5s --health-timeout 4s --health-retries 20
+    env:
+      DB_URL: jdbc:postgresql://127.0.0.1:5432/devpartner_test
+      DB_USER: devpartner_ci
+      DB_PASSWORD: ci-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: backend/pom.xml
+      - name: Create the schema only in this runner's disposable database
+        run: PGPASSWORD="$DB_PASSWORD" psql -X -h 127.0.0.1 -U "$DB_USER" -d devpartner_test -v ON_ERROR_STOP=1 -f backend/db/init.sql
+      - name: Test and package the API
+        working-directory: backend
+        run: mvn --batch-mode --no-transfer-progress verify
+
+  frontend:
+    name: React and deployment tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Test deployment and recovery with fake services
+        run: |
+          bash deploy/github-actions/test-release.sh
+          node --test deploy/github-actions/hub-retention.test.mjs
+      - name: Check how Docker resolves the single Compose file on EC2
+        shell: bash
+        run: |
+          set -euo pipefail
+          source deploy/github-actions/release.sh
+          base="$RUNNER_TEMP/devpartner-live"
+          mkdir -p "$base/download"
+          render_compose example "$GITHUB_SHA" < docker-compose.prod.yml \
+            > "$base/download/compose.yaml"
+          cd "$base"
+          touch .env api.env db.env
+          compose "$base/download/compose.yaml" config --format json |
+            jq -e --arg path "$PWD/tls" --arg sha "$GITHUB_SHA" '
+              .name == "devpartner-live" and
+              (.services | keys) == ["api","coturn","db","web"] and
+              .services.api.image == ("example/devpartner:backend-" + $sha) and
+              .services.web.image == ("example/devpartner:frontend-" + $sha) and
+              any(.services.web.volumes[]; .source == $path and .read_only == true)
+            ' >/dev/null
+      - name: Test and build the frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+  setup:
+    name: Show the AWS trust value
+    # The initial push can supply the identity needed to create the AWS role.
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'push' && !github.event.deleted && vars.AWS_ROLE_ARN == '') ||
+       (github.event_name == 'workflow_dispatch' && inputs.operation == 'setup'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      id-token: write
+    steps:
+      # GitHub can include immutable IDs in the subject. Display only the exact subject.
+      - name: Read this main branch's OIDC subject
+        shell: python
+        run: |
+          import base64, json, os, urllib.request
+          url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] + "&audience=sts.amazonaws.com"
+          token = os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
+          request = urllib.request.Request(url, headers={"Authorization": "Bearer " + token})
+          with urllib.request.urlopen(request, timeout=20) as response:
+              payload = json.load(response)["value"].split(".")[1]
+          subject = json.loads(base64.urlsafe_b64decode(payload + "=="))["sub"]
+          if not subject.endswith(":ref:refs/heads/main"):
+              raise SystemExit("Expected a GitHub OIDC subject for main.")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              print("CloudFormation GitHubSubject\n\n`" + subject + "`", file=summary)
+              print("\nUse this value in deploy/github-actions/aws.yaml. See the Phase 3 guide in deploy/github-actions/README.md.", file=summary)
+              if os.environ["GITHUB_EVENT_NAME"] == "push":
+                  print("::warning::AWS_ROLE_ARN is missing. No release was published. Follow the setup instructions in the run summary.")
+                  print("\nFinish server setup and set AWS_ROLE_ARN last. The next push to main will deploy unless AUTO_DEPLOY is false.", file=summary)
+
+  publish:
+    name: Publish both ARM64 images
+    needs: [backend, frontend]
+    # Pushes deploy by default after setup. An explicit false pauses automatic releases.
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'push' && !github.event.deleted &&
+        vars.AWS_ROLE_ARN != '' && vars.AUTO_DEPLOY != 'false') ||
+       (github.event_name == 'workflow_dispatch' && inputs.operation == 'release'))
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.build.outputs.version }}
+    env:
+      HUB_USER: ${{ vars.DOCKERHUB_USERNAME }}
+    steps:
+      - name: Check deployment settings before building images
+        shell: bash
+        env:
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          EC2_INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [[ -n "$HUB_USER" ]] || missing+=(DOCKERHUB_USERNAME)
+          for setting in DOCKERHUB_TOKEN AWS_ROLE_ARN AWS_REGION EC2_INSTANCE_ID; do
+            [[ -n "${!setting}" ]] || missing+=("$setting")
+          done
+          if (( ${#missing[@]} )); then
+            echo "::error::Missing GitHub Actions settings: ${missing[*]}. See deploy/github-actions/README.md."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the verified ARM64 ORAS client
+        run: bash deploy/github-actions/install-oras.sh
+      - name: Prepare the Compose file and build a matching image pair
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          source deploy/github-actions/release.sh
+          mkdir "$RUNNER_TEMP/release"
+          render_compose "$HUB_USER" "$version" < docker-compose.prod.yml \
+            > "$RUNNER_TEMP/release/compose.yaml"
+          # These empty placeholders are only for config validation and are never uploaded.
+          touch "$RUNNER_TEMP/release/api.env" "$RUNNER_TEMP/release/db.env"
+          docker compose -f "$RUNNER_TEMP/release/compose.yaml" config --quiet
+          for part in backend frontend; do
+            docker build --platform linux/arm64 --tag "$HUB_USER/devpartner:$part-$version" "./$part"
+            grep -Fq "image: \"$HUB_USER/devpartner:$part-$version\"" "$RUNNER_TEMP/release/compose.yaml"
+          done
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Push the release to Docker Hub
+        shell: bash
+        env:
+          HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          VERSION: ${{ steps.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          : "${HUB_TOKEN:?Set DOCKERHUB_TOKEN}"
+          printf '%s' "$HUB_TOKEN" | docker login --username "$HUB_USER" --password-stdin
+          unset HUB_TOKEN
+          trap 'docker logout >/dev/null' EXIT
+          docker push "$HUB_USER/devpartner:backend-$VERSION"
+          docker push "$HUB_USER/devpartner:frontend-$VERSION"
+          cd "$RUNNER_TEMP/release"
+          oras push --artifact-type application/vnd.devpartner.compose.v1 \
+            "docker.io/$HUB_USER/devpartner:compose-$VERSION" compose.yaml:application/yaml
+          printf 'Published version `%s`\n' "$VERSION" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    name: Update DevPartner on EC2
+    needs: publish
+    if: github.ref == 'refs/heads/main' && needs.publish.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    concurrency:
+      group: devpartner-ec2-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      EC2_INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+      VERSION: ${{ needs.publish.outputs.version }}
+    steps:
+      - name: Stop an older run from replacing a newer commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          : "${EC2_INSTANCE_ID:?Set EC2_INSTANCE_ID}"
+          head_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          if [ "$head_sha" != "$GITHUB_SHA" ]; then
+            echo "::error::main has changed. Release the latest commit."
+            exit 1
+          fi
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          role-session-name: devpartner-${{ github.run_id }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Run the fixed release command and wait for its result
+        shell: bash
+        run: |
+          set -euo pipefail
+          command_id=$(aws ssm send-command --document-name DevPartnerRelease \
+            --instance-ids "$EC2_INSTANCE_ID" --parameters "Version=$VERSION" \
+            --timeout-seconds 90 --query Command.CommandId --output text)
+          echo "Systems Manager command $command_id"
+          # A new command can take a few seconds to appear in GetCommandInvocation.
+          for attempt in {1..120}; do
+            if ! status=$(aws ssm get-command-invocation --command-id "$command_id" \
+              --instance-id "$EC2_INSTANCE_ID" --query Status --output text 2>&1); then
+              if [[ "$status" != *InvocationDoesNotExist* ]]; then
+                echo "::error::Unable to read the SSM command status. Check AWS permissions."
+                exit 1
+              fi
+            else
+              case "$status" in
+                Success) echo "EC2 confirmed $VERSION" >> "$GITHUB_STEP_SUMMARY"; exit 0 ;;
+                Pending|InProgress|Delayed) ;;
+                *) echo "::error::SSM returned $status. Review command $command_id in AWS."; exit 1 ;;
+              esac
+            fi
+            sleep 8
+          done
+          echo "::error::Timed out waiting for $command_id. Check AWS before retrying."
+          exit 1
+      - name: Verify public HTTPS and the anonymous session
+        shell: bash
+        run: |
+          set -euo pipefail
+          site=https://mydevpartner.online
+          curl -fsS --max-time 15 --retry 2 "$site/" | grep -F 'id="root"' >/dev/null
+          curl -fsS --max-time 15 --retry 2 "$site/api/session" |
+            jq -e '.providers.google == true and .providers.github == true and .user == null' >/dev/null
+          echo "Public homepage and provider availability verified." >> "$GITHUB_STEP_SUMMARY"
+      # Keep this inside the deployment lock. Failed releases never receive a success tag.
+      - name: Get the verified commit's registry tools
+        id: retention_tools
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: deploy/github-actions
+      - name: Install ORAS for success tags
+        id: retention_oras
+        if: steps.retention_tools.outcome == 'success'
+        continue-on-error: true
+        run: bash deploy/github-actions/install-oras.sh
+      - name: Retain five successful Docker Hub releases
+        id: retention
+        if: steps.retention_oras.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          HUB_USER: ${{ vars.DOCKERHUB_USERNAME }}
+          HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          DOCKERHUB_CLEANUP_TOKEN: ${{ secrets.DOCKERHUB_CLEANUP_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$HUB_TOKEN" | docker login --username "$HUB_USER" --password-stdin
+          unset HUB_TOKEN
+          trap 'docker logout >/dev/null' EXIT
+          node deploy/github-actions/hub-retention.mjs
+      - name: Report a registry maintenance failure
+        if: steps.retention.outcome != 'success'
+        run: |
+          echo "::warning::The deployment passed. Review the registry retention step."
+          echo "Docker Hub maintenance failed. Check permissions and tags." >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,6 @@
+docker/*.sh text eol=lf
+docker/*.template text eol=lf
+docker/*.yaml text eol=lf
+turn/turnserver.conf.example text eol=lf
+github-actions/*.sh text eol=lf
+github-actions/*.yaml text eol=lf

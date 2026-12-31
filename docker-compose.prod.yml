@@ -1,0 +1,78 @@
+# Manual EC2 deployment. The site directory starts with the HTTP challenge configuration.
+name: devpartner-live
+
+x-log: &log
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  db:
+    image: postgres:18
+    restart: unless-stopped
+    logging: *log
+    env_file: ./db.env
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - ./schema:/schema:ro
+    networks: [data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d postgres"]
+      interval: 5s
+      timeout: 4s
+      retries: 24
+
+  api:
+    image: "${HUB_USER:?Set HUB_USER in .env}/devpartner:backend-${VERSION:?Set VERSION in .env}"
+    restart: unless-stopped
+    logging: *log
+    env_file: ./api.env
+    environment:
+      SERVER_ADDRESS: "0.0.0.0"
+      SERVER_PORT: "8090"
+      SERVER_FORWARD_HEADERS_STRATEGY: framework
+      SERVER_SERVLET_SESSION_COOKIE_SECURE: "true"
+      APP_ORIGIN: "https://mydevpartner.online"
+      DB_URL: "jdbc:postgresql://db:5432/devpartner"
+      DB_USER: devpartner_app
+      JPA_DDL_AUTO: validate
+      STUN_URLS: "stun:mydevpartner.online:3478"
+      TURN_URLS: "turn:mydevpartner.online:3478?transport=udp,turn:mydevpartner.online:3478?transport=tcp,turns:mydevpartner.online:5349?transport=tcp"
+      TURN_TTL_SECONDS: "7200"
+      JAVA_TOOL_OPTIONS: "-Xmx640m"
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [app, data]
+
+  web:
+    image: "${HUB_USER:?Set HUB_USER in .env}/devpartner:frontend-${VERSION:?Set VERSION in .env}"
+    restart: unless-stopped
+    logging: *log
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./site:/etc/nginx/conf.d:ro
+      - ./acme:/var/www/acme:ro
+      - ./tls:/etc/nginx/tls:ro
+    networks: [app]
+
+  coturn:
+    image: coturn/coturn:4.19.2-r0
+    restart: unless-stopped
+    logging: *log
+    network_mode: host
+    command: ["-c", "/etc/coturn/turnserver.conf", "--log-file=stdout"]
+    volumes:
+      - ./turnserver.conf:/etc/coturn/turnserver.conf:ro
+      - ./tls:/etc/coturn/tls:ro
+
+networks:
+  app: {}
+  data:
+    internal: true
+
+volumes:
+  pgdata: {}

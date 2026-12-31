@@ -1,38 +1,36 @@
 package dev.devpartner.service;
 
+import lombok.RequiredArgsConstructor;
 import dev.devpartner.dao.ProfileDao;
 import dev.devpartner.dto.DeveloperMatch;
 import dev.devpartner.dto.DeveloperMatch.ConnectionState;
 import dev.devpartner.dto.ProfileResponse;
+import dev.devpartner.exception.StaleSkillsException;
 import dev.devpartner.model.AccountIdentity;
-import dev.devpartner.model.ConnectionRequest.Status;
 import dev.devpartner.model.Profile;
-import dev.devpartner.repo.ConnectionRequestRepository;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Slice;
+import org.springframework.data.domain.SliceImpl;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.server.ResponseStatusException;
 
-import java.util.Comparator;
 import java.util.List;
-import java.util.stream.Collectors;
-
-import static dev.devpartner.service.SkillPolicy.MIN_SHARED_SKILLS;
 
 /**
  * A service coordinates the work needed to complete a user request.
- * <p>Responsibility — Create or load profiles at sign-in and ask SkillPolicy to check edits before
- * ProfileDao saves them. For search, compare the user's saved skills with those of other accounts.
+ * <p>Responsibility — Load the signed-in profile, check for conflicting edits and combine each
+ * page of skill matches with the user's invitation status.
  */
 @Service
+@RequiredArgsConstructor
 public class ProfileService {
     private final ProfileDao profiles;
     private final SkillPolicy skills;
-    private final ConnectionRequestRepository requests;
-
-    public ProfileService(ProfileDao profiles, SkillPolicy skills, ConnectionRequestRepository requests) {
-        this.profiles = profiles;
-        this.skills = skills;
-        this.requests = requests;
-    }
+    private final DiscoveryService discovery;
+    private final ProfileChanges changes;
 
     @Transactional
     public void signIn(AccountIdentity identity) {
@@ -42,38 +40,39 @@ public class ProfileService {
     @Transactional(readOnly = true)
     public ProfileResponse currentProfile(AccountIdentity identity) {
         var profile = profiles.find(identity.accountId()).orElseGet(() -> new Profile(identity));
+        if (!profile.active()) throw ProfileAccess.hidden();
         return ProfileResponse.from(profile);
     }
 
     @Transactional
-    public ProfileResponse updateSkills(AccountIdentity identity, List<String> input) {
+    public ProfileResponse updateSkills(AccountIdentity identity, List<String> input, List<String> originalSkills) {
         var normalized = skills.normalize(input);
-        return ProfileResponse.from(profiles.replaceSkills(identity, normalized));
-    }
-
-    @Transactional(readOnly = true)
-    public List<DeveloperMatch> findMatches(AccountIdentity identity) {
-        var ownSkills = skills.matchKeys(profiles.find(identity.accountId()).map(Profile::getSkills).orElse(List.of()));
-        if (ownSkills.size() < MIN_SHARED_SKILLS) {
-            return List.of();
+        // saveIdentity locks the existing row until this transaction finishes.
+        var profile = profiles.saveIdentity(identity);
+        if (!profile.active()) throw ProfileAccess.hidden();
+        var saved = profile.getSkills();
+        if (!saved.equals(originalSkills == null ? List.of() : originalSkills) && !saved.equals(normalized)) {
+            throw new StaleSkillsException(ProfileResponse.from(profile));
         }
-
-        var outgoingStatuses = requests.findOutgoingStatuses(identity.accountId()).stream()
-                .collect(Collectors.toMap(ConnectionRequestRepository.OutgoingStatus::getRecipientKey,
-                        ConnectionRequestRepository.OutgoingStatus::getStatus));
-        return profiles.findMatchCandidates(identity.accountId()).stream()
-                .map(candidate -> new DeveloperMatch(candidate.getPublicId(), candidate.getUsername(),
-                        candidate.getDisplayName(), skills.sharedCount(ownSkills, List.of(candidate.getSkills())),
-                        matchState(outgoingStatuses.get(candidate.getPublicId()))))
-                .filter(match -> match.sharedSkillCount() >= MIN_SHARED_SKILLS)
-                .sorted(Comparator.comparingInt(DeveloperMatch::sharedSkillCount).reversed()
-                        .thenComparing(DeveloperMatch::developerKey))
-                .toList();
+        profile.replaceSkills(normalized);
+        if (!saved.equals(normalized)) changes.notifyFriends(profile.getAccountId());
+        return ProfileResponse.from(profile);
     }
 
-    private ConnectionState matchState(Status outgoing) {
-        if (outgoing == Status.PENDING) return ConnectionState.REQUEST_SENT;
-        if (outgoing == Status.REJECTED) return ConnectionState.CLOSED;
-        return ConnectionState.AVAILABLE;
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public Slice<DeveloperMatch> findMatches(AccountIdentity identity, int page) {
+        if (page < 0 || page > Integer.MAX_VALUE / DiscoveryService.PAGE) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Choose a valid search page.");
+        }
+        var pageable = PageRequest.of(page, DiscoveryService.PAGE);
+        var owner = profiles.find(identity.accountId()).filter(Profile::active);
+        if (owner.isEmpty() || owner.get().matchingSkills().isEmpty() || page >= DiscoveryService.MAX_PAGES) {
+            return new SliceImpl<>(List.of(), pageable, false);
+        }
+        var matches = discovery.similar(owner.get(), page);
+        var cards = matches.results().stream().map(row -> new DeveloperMatch(row.developerKey(), row.username(),
+                row.name(), row.avatar(), row.sharedSkillCount(), row.searchedSkillCount(), row.matchPercentage(),
+                row.confidence(), ConnectionState.valueOf(row.connectionState()))).toList();
+        return new SliceImpl<>(cards, pageable, matches.hasNext());
     }
 }

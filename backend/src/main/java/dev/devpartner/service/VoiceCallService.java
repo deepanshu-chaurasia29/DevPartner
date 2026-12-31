@@ -1,5 +1,7 @@
 package dev.devpartner.service;
 
+import org.springframework.transaction.event.TransactionalEventListener;
+import lombok.RequiredArgsConstructor;
 import dev.devpartner.dao.ProfileDao;
 import dev.devpartner.dto.VoiceEvent;
 import dev.devpartner.dto.VoiceIceConfiguration;
@@ -8,10 +10,6 @@ import dev.devpartner.model.Profile;
 import dev.devpartner.repo.ConnectionRequestRepository;
 import org.springframework.context.event.EventListener;
 import org.springframework.http.HttpStatus;
-import org.springframework.messaging.simp.SimpMessageHeaderAccessor;
-import org.springframework.messaging.simp.SimpMessageType;
-import org.springframework.messaging.simp.SimpMessagingTemplate;
-import org.springframework.messaging.simp.user.SimpUserRegistry;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.web.server.ResponseStatusException;
@@ -20,7 +18,6 @@ import org.springframework.web.socket.messaging.SessionDisconnectEvent;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -33,6 +30,7 @@ import static dev.devpartner.model.ConnectionRequest.Status.ACCEPTED;
  * <p>Responsibility — Authorize its actions and send private signaling only to the participating tabs.
  */
 @Service
+@RequiredArgsConstructor
 public class VoiceCallService {
     private static final String QUEUE = "/queue/voice";
     private static final Duration RING_TIME = Duration.ofSeconds(30);
@@ -40,19 +38,9 @@ public class VoiceCallService {
     private final ProfileDao profiles;
     private final ConnectionRequestRepository connections;
     private final VoiceIceService ice;
-    private final SimpUserRegistry users;
-    private final SimpMessagingTemplate broker;
+    private final PrivateMessages messages;
     private final Map<UUID, Call> calls = new HashMap<>();
     private final Map<String, UUID> byAccount = new HashMap<>();
-
-    public VoiceCallService(ProfileDao profiles, ConnectionRequestRepository connections, VoiceIceService ice,
-                            SimpUserRegistry users, SimpMessagingTemplate broker) {
-        this.profiles = profiles;
-        this.connections = connections;
-        this.ice = ice;
-        this.users = users;
-        this.broker = broker;
-    }
 
     public synchronized void signal(String account, String socket, VoiceSignal signal) {
         if (signal.callId() == null || signal.action() == null) return;
@@ -72,6 +60,11 @@ public class VoiceCallService {
         switch (signal.action()) {
             case ACCEPT -> {
                 if (!caller && call.acceptedAt == null) {
+                    if (!profiles.find(account).filter(Profile::active).map(p -> p.getPrivacy().allowsCalls()).orElse(false)
+                            || !connections.hasConnection(call.caller.account(),account,ACCEPTED)) {
+                        end(call, "UNAVAILABLE");
+                        return;
+                    }
                     call.calleeSocket = socket;
                     call.acceptedAt = Instant.now();
                     for (String other : call.ringingSockets) {
@@ -118,7 +111,7 @@ public class VoiceCallService {
         }
         Profile caller = profiles.find(account).orElse(null);
         Profile callee = signal.recipientKey() == null ? null : profiles.findByPublicId(signal.recipientKey()).orElse(null);
-        if (caller == null || callee == null || account.equals(callee.getAccountId())
+        if (caller == null || callee == null || !callee.getPrivacy().allowsCalls() || account.equals(callee.getAccountId())
                 || !connections.hasConnection(account, callee.getAccountId(), ACCEPTED)) {
             send(socket, VoiceEvent.state(id, "ERROR", "CONNECTION_REQUIRED"));
             return;
@@ -127,7 +120,7 @@ public class VoiceCallService {
             send(socket, VoiceEvent.state(id, "ERROR", "BUSY"));
             return;
         }
-        Set<String> listening = listeningSockets(callee.getAccountId());
+        Set<String> listening = messages.listeningSockets(callee.getAccountId(), QUEUE);
         if (listening.isEmpty()) {
             send(socket, VoiceEvent.state(id, "ERROR", "OFFLINE"));
             return;
@@ -151,6 +144,12 @@ public class VoiceCallService {
         }
         UUID participant = account.equals(call.caller.account()) ? call.caller.publicId() : call.callee.publicId();
         return ice.credentials(participant, call.acceptedAt);
+    }
+
+    @TransactionalEventListener
+    public synchronized void relationshipEnded(ConnectionRequestService.ContactEnded event) {
+        var call = calls.get(byAccount.get(event.first()));
+        if (call != null && call.id.equals(byAccount.get(event.second()))) end(call, "UNAVAILABLE");
     }
 
     @EventListener
@@ -180,19 +179,6 @@ public class VoiceCallService {
         }
     }
 
-    private Set<String> listeningSockets(String account) {
-        var user = users.getUser(account);
-        var listening = new HashSet<String>();
-        if (user != null) {
-            for (var session : user.getSessions()) {
-                if (session.getSubscriptions().stream().anyMatch(s -> ("/user" + QUEUE).equals(s.getDestination()))) {
-                    listening.add(session.getId());
-                }
-            }
-        }
-        return listening;
-    }
-
     private void relay(Call call, boolean fromCaller, VoiceEvent event) {
         send(fromCaller ? call.calleeSocket : call.callerSocket, event);
     }
@@ -212,11 +198,7 @@ public class VoiceCallService {
     }
 
     private void send(String socket, VoiceEvent event) {
-        var headers = SimpMessageHeaderAccessor.create(SimpMessageType.MESSAGE);
-        headers.setSessionId(socket);
-        headers.setLeaveMutable(true);
-        // Using the session ID as the destination keeps delivery on that socket if it disconnects.
-        broker.convertAndSendToUser(socket, QUEUE, event, headers.getMessageHeaders());
+        messages.sendToSocket(socket, QUEUE, event);
     }
 
     private static boolean validSdp(String sdp) {

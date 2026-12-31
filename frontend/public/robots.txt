@@ -1,0 +1,11 @@
+User-agent: *
+Allow: /
+Disallow: /api/
+Disallow: /oauth2/
+Disallow: /login/
+Disallow: /ws/
+Disallow: /profile
+Disallow: /skills
+Disallow: /connections
+Disallow: /requests
+Disallow: /discover

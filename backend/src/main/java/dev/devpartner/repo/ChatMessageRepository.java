@@ -1,5 +1,6 @@
 package dev.devpartner.repo;
 
+import org.springframework.data.jpa.repository.Modifying;
 import dev.devpartner.dto.ChatMessageView;
 import dev.devpartner.model.ChatMessage;
 import org.springframework.data.domain.Pageable;
@@ -16,6 +17,36 @@ import java.util.UUID;
  */
 public interface ChatMessageRepository extends JpaRepository<ChatMessage, Long> {
     Optional<ChatMessage> findBySender_AccountIdAndClientMessageId(String senderId, UUID clientMessageId);
+
+    @Modifying
+    @Query("""
+            update ChatMessage m set m.unread=false
+            where m.recipient.accountId=:owner and m.sender.accountId=:partner and m.unread=true and m.id<=:through
+            """)
+    int markRead(String owner, String partner, long through);
+
+    boolean existsByIdAndRecipient_AccountIdAndSender_AccountId(Long id, String owner, String partner);
+
+    @Query("""
+            select count(m) from ChatMessage m where m.recipient.accountId=:owner and m.unread=true
+            and coalesce(m.sender.accountStatus,'ACTIVE')='ACTIVE'
+            and exists (select 1 from ConnectionRequest r where r.status=ACCEPTED and
+                ((r.sender=m.sender and r.recipient=m.recipient) or (r.sender=m.recipient and r.recipient=m.sender)))
+            """)
+    long unreadCount(String owner);
+
+    @Query("""
+            select m.sender.publicId as peer, count(m) as total from ChatMessage m
+            where m.recipient.accountId=:owner and m.unread=true and m.sender.publicId in :keys
+            group by m.sender.publicId
+            """)
+    List<Unread> unreadFor(String owner, List<UUID> keys);
+
+    /** Responsibility — Report a count for a visible conversation without returning message text. */
+    interface Unread {
+        UUID getPeer();
+        long getTotal();
+    }
 
     @Query("""
             select new dev.devpartner.dto.ChatMessageView(
