@@ -127,11 +127,18 @@ jobs:
           touch "$RUNNER_TEMP/release/api.env" "$RUNNER_TEMP/release/db.env"
           docker compose -f "$RUNNER_TEMP/release/compose.yaml" config --quiet
           # A healthy previous deployment must not pass the new release's public check.
-          printf '%s\n' "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" > frontend/public/devpartner-version.txt
+          build="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          printf '%s\n' "$build" > frontend/public/devpartner-version.txt
+          # release.sh sets umask 077 for private files. Nginx must read this public marker.
+          chmod 0644 frontend/public/devpartner-version.txt
           for part in backend frontend; do
             docker build --platform linux/arm64 --tag "$HUB_USER/devpartner:$part-$version" "./$part"
             grep -Fq "image: \"$HUB_USER/devpartner:$part-$version\"" "$RUNNER_TEMP/release/compose.yaml"
           done
+          # Fail before publishing if the final image lost the marker or its read permission.
+          docker run --rm --network none --user nginx --entrypoint cat \
+            "$HUB_USER/devpartner:frontend-$version" /usr/share/nginx/html/devpartner-version.txt |
+            grep -Fxq "$build"
           echo "VERSION=$version" >> "$GITHUB_ENV"
       - name: Publish the complete release for EC2
         env:
