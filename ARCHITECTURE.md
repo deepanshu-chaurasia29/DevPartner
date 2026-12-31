@@ -198,15 +198,15 @@ Nginx initially serves the certificate challenge only. Once Certbot obtains the 
 
 ## Phase 3 · GitHub Actions releases
 
-Run the Java tests against a disposable PostgreSQL 18 schema and check the React tests and production build for pull requests and main. Pull requests only run tests. A push to main without an AWS role shows the exact GitHub identity for initial setup. Once configured, each push to main releases automatically after both test jobs succeed. Setting `AUTO_DEPLOY=false` pauses push releases. An operator can still request setup or a release explicitly on main.
+Run the Java tests against a disposable PostgreSQL 18 schema and check the React tests and production build for pull requests and main. Pull requests only run tests. Each push to main releases after both test jobs succeed. Setting `AUTO_DEPLOY=false` pauses push releases. An operator can still request a release on main.
 
 Check the required GitHub settings before building either image. Build both images on an Arm64 runner with the existing Dockerfiles and publish one version per run attempt to the private Docker Hub repository. The deployment lock and branch head check prevent an older run from replacing a newer release.
 
-Use short-lived GitHub OIDC credentials to invoke one Systems Manager command on the existing EC2 instance. The host owns the deployment script, private registry read access and application secrets. Keep SSH restricted to the operator. No new application API, persistent data model or network listener is needed.
+GitHub publishes both images and the verified Compose file before moving the Docker Hub tag `deploy-main`. EC2 checks the tag once a minute with a systemd timer. The host needs read access to the private repository. GitHub needs write access to Docker Hub and receives no AWS credentials or SSH key. Restrict registry writers and protect main, since the registry supplies the application code. Keep SSH restricted to the operator. The old AWS role template is unused.
 
 Use the root `docker-compose.prod.yml` as the single source for all four services. The TLS, Nginx and TURN bind mounts prevent direct publication through Docker Compose. Publish the YAML as a single Docker Hub artifact with ORAS after publishing both images. Substitute only the registry namespace and image version. EC2 compares the downloaded bytes with its approved `compose.yaml` template before giving the file to Docker. This allows new application images while keeping host permissions under operator control.
 
-Serialize updates. Pull both images before changing containers, check the local HTTPS homepage and anonymous session, then save the version. Try to restore the previous images on a failed switch. Check public HTTPS separately because an external network problem can also prevent access. Deploy only api and web. Review schema changes, database backups and TURN updates separately. See the [setup and recovery instructions](deploy/github-actions/README.md).
+Serialize updates. Pin the downloaded Compose file to the digest found by the timer. Retry transient failures before the switch. Record each attempted switch to prevent a broken version from restarting the site every minute. Pull both images before changing containers, check the local HTTPS homepage and anonymous session, then save the version. Try to restore the previous images on a failed switch. GitHub checks a public build marker and the anonymous session before recording success. Deploy only api and web. Review schema changes, database backups and TURN updates separately. See the [setup and recovery instructions](deploy/github-actions/README.md).
 
 ### EC2 image retention
 

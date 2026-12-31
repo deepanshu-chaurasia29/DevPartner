@@ -6,7 +6,7 @@ Before changing the application, read the [project guidelines](AGENTS.md) and [b
 
 Start with [local Docker Compose](deploy/local/README.md). For a public server, see the [AWS EC2 deployment guide with PostgreSQL, TURN and a monthly cost estimate](deploy/aws-ec2.md).
 
-For Docker Hub releases, start with the [manual EC2 deployment](deploy/ec2-manual/README.md). Follow the [one-time GitHub Actions setup](deploy/github-actions/README.md). The initial push without an AWS role shows the GitHub identity for AWS. After setup, each push to `main` automatically tests, publishes and deploys both application images. Pull requests run tests only. Set the repository variable `AUTO_DEPLOY=false` to pause automatic releases.
+For Docker Hub releases, start with the [manual EC2 deployment](deploy/ec2-manual/README.md). Follow the [one-time GitHub Actions setup](deploy/github-actions/README.md). Pushes to `main` test both applications and publish a release to Docker Hub. EC2 checks for releases once a minute. GitHub verifies the new version over public HTTPS. Pull requests run tests only. Set the repository variable `AUTO_DEPLOY=false` to pause push releases.
 
 ## Project layout
 

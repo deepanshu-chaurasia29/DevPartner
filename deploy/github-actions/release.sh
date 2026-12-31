@@ -1,5 +1,5 @@
 #!/bin/bash
-# Installed by the EC2 administrator. Systems Manager can supply only a version.
+# The EC2 timer checks Docker Hub for a complete, versioned release.
 set -euo pipefail
 umask 077
 ci_version_pattern='^[a-f0-9]{40}-[0-9]{1,20}-[0-9]{1,10}$'
@@ -87,8 +87,8 @@ finish_release() {
 }
 
 release() {
-    local next=${1:-}
-    [[ "$next" =~ $ci_version_pattern ]] || fail "Invalid release version."
+    local next=${1:-} digest='' source_ref
+    [[ "$next" == --check || "$next" =~ $ci_version_pattern ]] || fail "Invalid release version."
     exec 9>.release.lock
     flock -n 9 || fail "Another deployment is running."
     [[ -f .env && -f compose.yaml ]] || fail "Phase 2 configuration is missing."
@@ -98,8 +98,30 @@ release() {
     hub=$(sed -n 's/^HUB_USER=//p' .env)
     [[ "$previous" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$ ]] || fail "Check VERSION in .env."
     [[ "$hub" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || fail "Check HUB_USER in .env."
+    local repo="docker.io/$hub/devpartner"
+    if [[ "$next" == --check ]]; then
+        # Check only the tag on an idle tick. Pin the download to the digest we saw.
+        if ! digest=$(oras resolve "$repo:deploy-main" 2>&1); then
+            if [[ ! -e .deploy-attempt && "$digest" == *"not found"* ]]; then
+                echo "Waiting for the first GitHub release."
+                return 0
+            fi
+            fail "Cannot read deploy-main. Check the Docker Hub login and repository."
+        fi
+        [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || fail "Invalid release digest."
+        if [[ -f .deploy-attempt && "$(<.deploy-attempt)" == "$digest" ]]; then
+            return 0
+        fi
+        source_ref="$repo@$digest"
+        next=$(oras manifest fetch "$source_ref" |
+            jq -er '.annotations["org.opencontainers.image.version"]')
+        [[ "$next" =~ $ci_version_pattern ]] || fail "Invalid published version."
+    else
+        source_ref="$repo:compose-$next"
+    fi
     site_ready || fail "Current HTTPS site or session is unhealthy. Repair Phase 2 first."
     if [[ "$next" == "$previous" ]]; then
+        if [[ -n "$digest" ]]; then printf '%s\n' "$digest" > .deploy-attempt; fi
         echo "Already serving $next."
         return 0
     fi
@@ -112,7 +134,7 @@ release() {
     trap finish_release EXIT
     trap 'exit 1' INT TERM HUP
     mkdir "$scratch/bundle"
-    oras pull --max-unpack-size 64KiB --output "$scratch/bundle" "docker.io/$hub/devpartner:compose-$next"
+    oras pull --max-unpack-size 64KiB --output "$scratch/bundle" "$source_ref"
     local file="$scratch/bundle/compose.yaml"
     [[ -f "$file" && ! -L "$file" ]] || fail "Expected one compose.yaml file."
     render_compose "$hub" "$next" < compose.yaml | cmp -s - "$file" ||
@@ -120,6 +142,8 @@ release() {
     compose "$file" config --quiet
     compose "$file" pull api web
     sed "s/^VERSION=.*/VERSION=$next/" .env > "$scratch/next.env"
+    # Network errors before this point can retry. A broken startup gets one attempt.
+    if [[ -n "$digest" ]]; then printf '%s\n' "$digest" > .deploy-attempt; fi
     switching=yes
     start_pair "$file"
     wait_until_ready || fail "New site or session did not become healthy."

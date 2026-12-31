@@ -4,10 +4,12 @@ set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
-trap 'rm -f -- "$work"/{compose.yaml,original,simulate.sh,.env,serving,events,cleanup,log,.previous-version,.release.lock}; rmdir "$work"' EXIT
+trap 'rm -f -- "$work"/{compose.yaml,original,simulate.sh,.env,serving,events,cleanup,log,.previous-version,.release.lock,.deploy-attempt}; rmdir "$work"' EXIT
 cd "$work"
 cp "$script_dir/../../docker-compose.prod.yml" compose.yaml
 next=0123456789abcdef0123456789abcdef01234567-1234-1
+export published=$next
+export marker=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 export prior=0123456789abcdef0123456789abcdef01234567-1233-1
 export obsolete=0123456789abcdef0123456789abcdef01234567-1230-2
 export in_use=0123456789abcdef0123456789abcdef01234567-1231-1
@@ -20,7 +22,26 @@ flock() { [[ "$scenario" != busy ]]; }
 sleep() { SECONDS=$((SECONDS + 130)); }
 
 oras() {
-    [[ "$*" == "pull --max-unpack-size 64KiB --output $scratch/bundle docker.io/example/devpartner:compose-$next" ]] || exit 14
+    local ref="docker.io/example/devpartner"
+    case "$1" in
+        resolve)
+            [[ "$*" == "resolve $ref:deploy-main" ]] || exit 23
+            case "$scenario" in
+                waiting) echo 'not found' >&2; return 1 ;;
+                denied) echo 'access denied' >&2; return 1 ;;
+                invalid_digest) echo 'bad digest'; return 0 ;;
+            esac
+            echo "$marker"
+            return 0 ;;
+        manifest)
+            [[ "$*" == "manifest fetch $ref@$marker" && "$scenario" != idle ]] || exit 24
+            local version=$published
+            if [[ "$scenario" == invalid_version ]]; then version='bad tag'; fi
+            printf '{"annotations":{"org.opencontainers.image.version":"%s"}}\n' "$version"
+            return 0 ;;
+    esac
+    if [[ -n "$digest" ]]; then ref="$ref@$marker"; else ref="$ref:compose-$next"; fi
+    [[ "$*" == "pull --max-unpack-size 64KiB --output $scratch/bundle $ref" ]] || exit 14
     [[ "$scenario" != unavailable ]] || return 1
     local output="$scratch/bundle/compose.yaml"
     render_compose example "$next" < compose.yaml > "$output"
@@ -83,6 +104,8 @@ docker() {
 curl() {
     if [[ "$scenario" == offline ]]; then return 22; fi
     case "${!#}" in
+        https://mydevpartner.online/devpartner-version.txt?build=1234-1)
+            if [[ "$scenario" == old_site ]]; then echo '1233-1'; else echo '1234-1'; fi ;;
         https://mydevpartner.online/) echo '<div id="root"></div>' ;;
         https://mydevpartner.online/api/session)
             if [[ "$scenario" == unhealthy && $(cat serving) != "$prior" ]]; then
@@ -96,7 +119,18 @@ curl() {
 
 # The GitHub Ubuntu runner uses jq. Git Bash on Windows may lack it.
 if ! command -v jq >/dev/null; then
-    jq() { grep -F '"google":true,"github":true'; }
+    jq() {
+        if [[ "$1" == -er ]]; then
+            node -pe 'JSON.parse(require("fs").readFileSync(0, "utf8")).annotations["org.opencontainers.image.version"]'
+        else
+            grep -F '"google":true,"github":true'
+        fi
+    }
+fi
+if [[ "$2" == verify ]]; then
+    source "$(dirname "$1")/verify-live.sh"
+    verify_live 1234-1
+    exit
 fi
 release "$2"
 SH
@@ -164,3 +198,35 @@ run_case inventory "$next" ok
 run_case containers "$next" ok
 run_case retained "$next" ok
 run_case success "$next" ok
+
+# Repeated timer ticks use the same files, exactly as the EC2 service does.
+tick() {
+    local scenario=$1 expected=$2 action=${3:---check} result=failed
+    if scenario="$scenario" bash simulate.sh "$script_dir/release.sh" "$action" >log 2>&1; then
+        result=ok
+    fi
+    if [[ "$result" != "$expected" ]]; then cat log; exit 1; fi
+    echo "PASS $scenario ($action)"
+}
+for scenario in denied invalid_digest invalid_version; do tick "$scenario" failed; done
+tick waiting ok
+[[ ! -e .deploy-attempt ]]
+cp original .env
+echo "$prior" > serving
+: > events
+tick pull failed
+[[ ! -e .deploy-attempt && $(cat serving) == "$prior" ]]
+tick unhealthy failed
+grep -Fq 'Previous version restored.' log
+[[ $(cat serving) == "$prior" && $(cat .deploy-attempt) == "$marker" ]]
+count=$(wc -l < events)
+tick idle ok
+[[ $(wc -l < events) == "$count" ]]
+marker=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+tick new_release ok
+[[ $(cat serving) == "$next" && $(cat .deploy-attempt) == "$marker" ]]
+count=$(wc -l < events)
+tick idle ok
+[[ $(wc -l < events) == "$count" ]]
+tick old_site failed verify
+tick live_site ok verify
