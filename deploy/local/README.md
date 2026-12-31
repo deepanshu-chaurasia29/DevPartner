@@ -1,6 +1,6 @@
 # Phase 1 — Run DevPartner locally with Docker
 
-Use Windows PowerShell and Docker Desktop in Linux container mode. You run these commands yourself. This guide assumes the two local images and the database container from our earlier steps. It does not pull application images from Docker Hub, deploy to EC2 or change the public domain.
+Use Windows PowerShell and Docker Desktop in Linux container mode. You run these commands yourself. This guide assumes the two local images and the database container from our earlier steps. It does not pull application images from Docker Hub, deploy to EC2 or change the publlic domain 
 
 ```text
 Browser at http://127.0.0.1:5173
